@@ -35,7 +35,7 @@ Four states, set per-task at create + editable later. `Enforce` is the full cage
 
 ## Layered model
 
-1. `sandbox-exec -f <profile.sb>` — kernel seatbelt. Profile rendered to `$TMPDIR/termic-sandbox-<wsId>.sb`. A pure allow-list under `(deny default)`: reads and writes only where the profile carves them out (task + agent dirs, caches, system roots, runtime paths). Secrets (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.docker/config.json`, `~/.kube`, `~/.config/gh/hosts.yml`) are denied by never being on that list, so an entry that covers one (`$HOME`, say) re-exposes it. The Keychain IS on the list (`~/Library/Keychains`, and every `mach-lookup` is allowed) unless the task blocks it: see "Keychain" below. `(deny network*)` except loopback to the proxy — UNLESS `EnforceFs`, which emits `(allow network*)` instead.
+1. `sandbox-exec -f <profile.sb>` — kernel seatbelt. Profile rendered to `$TMPDIR/termic-sandbox-<wsId>.sb`. A pure allow-list under `(deny default)`: reads and writes only where the profile carves them out (task + agent dirs, caches, system roots, runtime paths). Secrets (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.docker/config.json`, `~/.kube`, `~/.config/gh/hosts.yml`) are denied by never being on that list, so an entry that covers one (`$HOME`, say) re-exposes it. The Keychain IS on the list (`~/Library/Keychains`, and every `mach-lookup` is allowed) unless the task blocks it: see "Credential stores" below. `(deny network*)` except loopback to the proxy — UNLESS `EnforceFs`, which emits `(allow network*)` instead.
 2. Per-task **in-process CONNECT proxy** on an OS-assigned port (Rust thread inside Tauri binary). Regex hostname allowlist per CLI: claude→anthropic, gemini→google, codex→openai, muse→meta (`api.meta.ai` for both the Model API and the release channel, `auth.meta.com` + `accountscenter.meta.com` for the device-code login, `lookaside.facebook.com` for the launcher's binary download, so a blocked self-update reads as a stale version), devin→devin.ai + codeium (`api.devin.ai` for the API, `cli.devin.ai` for installs/updates, `app.devin.ai` for the web UI, plus the Codeium-lineage telemetry hosts the binary still dials: `server.codeium.com`, `unleash.codeium.com`, `*.sentry.io`, `openrouter.ai`) + baseline (github, gitlab, azure devops + its Entra token endpoint + the ARM host `az login` finishes through, npmjs, pypi, crates.io, CA OCSP) + task extras. Non-matching → HTTP 403. Stopped via `SandboxBundle::Drop` on PTY teardown. **Not started in `EnforceFs`** (no network sandbox).
 
 ## Key behaviors
@@ -331,7 +331,7 @@ canonical path and `write_atomic` walks the path again, so a link swapped
 in between is followed. `write_atomic` does refuse a link planted at its
 temp name: the name is random and created `O_EXCL`.
 
-## Keychain: open by default, blockable per task
+## Credential stores (Keychain, 1Password): open by default, blockable per task
 
 **Default (open).** The header allows all `mach-lookup`, which includes
 the Keychain services, and `~/Library/Keychains` is on
@@ -551,6 +551,86 @@ then it is opt-in. A stopgap that needs no termic change:
 `gh auth login --insecure-storage` and `credential.helper store` move
 those two credentials into files the cage already denies.
 
+**1Password.** The same checkbox (labelled "Block credential stores")
+and the same gate, `blocks_keychain`: the saved field and the function
+keep their Keychain names, since a rename touches every create path and
+the saved field for no user-visible gain. While it is on,
+`render_profile_with` also emits, right after the Keychain rules,
+`ONEPASSWORD_MACH_DENY` and a read+write deny on op's config dirs
+(`onepassword_dirs`: `~/.config/op`, `~/.op`, `~/.config/.op`, and
+`$XDG_CONFIG_HOME/op` as Termic sees it, literal and resolved like
+`keychain_dirs`). Every known store is blocked whether or not one is
+configured: rules for an absent app cost nothing, and the profile stays
+independent of Settings.
+
+The Mach deny is a prefix, `2BUA8C4S2C.com.1password` (1Password's team
+id) plus `com.1password`: a sandboxed app in that app group can only
+register Mach names under its team id, so the prefix covers the CLI
+integration's XPC endpoint without naming it. The group container
+(`~/Library/Group Containers/2BUA8C4S2C.com.1password`) holds the app's
+encrypted vault data, so its files are denied too, after every file
+allow, even one a user added that covers it (`~/Library`):
+`onepassword_group_file_rules`. The one exception is the 1Password SSH
+agent's socket (`t/agent.sock`): that agent signs without ever handing
+out a value, so git-over-SSH signing keeps working in a blocked task. It
+gets back a read of the socket and the metadata of the two dirs on its
+way, never a write (the agent could otherwise swap the socket for its
+own). Socket connects into the container are cut as well
+(`onepassword_socket_rules`), in case op reaches the app over a socket
+there rather than Mach, with the agent's socket re-allowed after that.
+Those rules go at the end of the network section, after the broad
+unix-socket allow (Enforce) or `(allow network*)` (EnforceFs), since the
+last match wins. `blocked_profiles_compile` checks that sandbox-exec
+accepts the blocked profile in both modes; it runs inside a cage too,
+since sandbox-exec parses and type-checks a profile before it applies
+one.
+
+**Not measured yet.** Unlike the Keychain rules above, these were not
+derived from the deny log: the names come from how 1Password registers
+its services, not from watching `op` in a cage. The check is an opt-in
+test that needs op 2 with the app integration on and the app unlocked;
+it runs `op whoami` in an open cage (the control) and a blocked one, and
+never reads an item. Both runs point op at a copy of its config in a
+temp dir (`--config`), the way an agent would sidestep the config dir
+deny, so a blocked failure can only mean the transport is cut:
+
+```sh
+TERMIC_OP_CAGE_TEST=1 cargo test onepassword_block_cuts_off_op_in_the_cage
+```
+
+It cannot run from inside a caged task (nested `sandbox-exec` fails),
+so run it from an uncaged terminal. Until it has passed on a real Mac,
+treat "1Password blocked" as intended, not proven; the UI copy says
+"known to use" for that reason.
+
+Five more things are not measured yet:
+
+- whether op's stderr shapes for a GUI child match op 2.x's documented
+  ones, which `classify` and its synthetic fixtures assume;
+- whether an approval the broker raises (op keeps it about 10 minutes per
+  account) also covers `op` run by an agent in a task WITHOUT the block,
+  the default. If it does, a broker read quietly opens the account to
+  every unblocked task for that window. Check by approving a broker read,
+  then running `op whoami` / `op item list` in an unblocked task's
+  terminal, and record the answer here;
+- whether the SSH agent's socket still connects in a blocked task: what
+  a unix-socket connect needs from the file rules is unknown, and the
+  re-allows above are the most it could. Check with `ssh-add -l` in a
+  blocked task whose `SSH_AUTH_SOCK` points at it;
+- whether the 1Password app accepts the copy Termic runs (below) from
+  its own data dir. It is the same signed file, and the app checks the
+  connecting op's signature, not its path, but nobody has tried it;
+- whether one approval carries across separate non-tty `op` children
+  (if not, every cache miss is a new Touch ID and the prefetch buys
+  nothing), and whether `op whoami` can ever prompt, which the status
+  poll assumes it cannot. Also that op 2.x accepts `--cache=false` after
+  the subcommand and starts no cache daemon with it.
+
+Docker needs nothing here either: `Task::keychain_blocked()` is false
+under Docker, so no role or store applies, and `docker::build_spec`
+mounts none of op's paths by default (a user who adds `.config/op` to
+`docker_shared_config_dirs` hands the container op's config on purpose).
+
 ## Env vars kept out of agents
 
 Termic launched from a shell (`make beta`, `open` from a terminal) inherits
@@ -567,7 +647,13 @@ built-in names from `ENV_GUARD_BUILTIN` in `secretsSettings/model.ts`, which
 **What is on the list.** A name in `env_guard::BUILTIN` (credentials with no
 recognisable value shape: `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, ...), a
 value `secrets::token_prefix` recognises under ANY name, or a name the user
-added (`Settings.env_guard`). The UI only ever sees names: `env_guard_list`
+added (`Settings.env_guard`). `env_guard::builtin` also matches the
+prefixes in `BUILTIN_PREFIX` (`OP_SESSION_`, the per-account session
+token `op signin` exports; the bare prefix itself does not match), and
+`BUILTIN` carries 1Password's `OP_SERVICE_ACCOUNT_TOKEN` and
+`OP_CONNECT_TOKEN`, which read every vault they were granted with no
+app prompt. `ENV_GUARD_BUILTIN_PREFIX` mirrors the prefixes for the tip.
+The UI only ever sees names: `env_guard_list`
 reports why a var is listed, never any part of its value.
 
 **Who it is kept from.** Caged agents by default. A rule with `all` keeps a
@@ -827,8 +913,121 @@ request to `/graphql` is an unknown mutation, a doubled `service=` on
 `X-Termic-Secrets: blocked-by-role` and the body
 `blocked by Termic role "<name>" (<METHOD> <path>)`.
 
+**The read path** (`broker/store.rs`). Every value is read through one
+seam that picks the provider from the secret's `kind`: the Keychain
+(`keychain.rs`) or a 1Password store (`onepassword.rs`, resolved from the
+spawn's settings snapshot, `StartArgs.stores`). Both share one 60s cache,
+keyed by (kind, service, account, the store's account, reference), so a
+store re-pointed at another account never reuses the old value (and a
+live spawn whose store moved shows as stale, `bindings_changed`). Every
+read drops every expired value, poisoned slots included, so a deleted
+secret's token sits in memory until the next read of anything at most;
+nothing sweeps on a timer. Reads are single-flight per item: a cold read
+holds that item's slot, and callers that waited get its answer, a
+failure included,
+so ten requests on a cold 1Password secret cost one `op read` and one
+Touch ID prompt, and a dismissed prompt is not shown nine more times. A
+failure about the ACCOUNT (dismissed, locked, op's own error) is never
+cached in the slot past the callers that waited on it; the gate below
+keeps those. A failure about the ITEM itself (no such item, or a value
+`checked` refuses) is the item's own answer and is reused for the 60s
+like a value, so an agent retrying a mistyped reference costs one `op
+read` a minute, not one per request (op's app integration may count
+reads against a daily cap). Test access
+(`probe`) bypasses a cached value but still takes the slot. Every value,
+whatever read it, passes `store::checked`: text, trimmed, not empty, no
+control characters, at most 16 KiB.
+
+**The prompt gate.** A store's reads can raise the app's approval sheet,
+so each store account has a gate (`store::gate`): every op call that can
+prompt (a read, Unlock's `op signin`) holds it, so one sheet shows at a
+time and Unlock waits for a read's sheet rather than stacking a second.
+Any failed answer from the account (anything but a value, "no such
+item", or a value `checked` refused, which are the item's own) is
+remembered for 5 minutes, and reads nobody asked for in the UI, an
+agent's request or a prefetch, get that answer from memory without
+running op. Without it an agent retrying on its 503 would keep the sheet
+on screen until the user approved it to make it stop. It is any failure
+and not only a `denied` because the stderr shapes are unmeasured: a
+dismissal op words some other way must not reset it. While it lasts the
+store's status reads `locked` without asking op (or `error` with op's
+line, when what is remembered is an error rather than a dismissal), so the Stores tab and
+the task popover offer Unlock instead of saying Ready while every read is
+refused. Test access and Unlock are the user asking: they always run,
+and their answer replaces the memory (a yes clears it, a dismissed
+Unlock keeps it). The memory is per account, not per task, on purpose:
+one "no" answers every task on that account, and so does a prompt an
+agent raised while nobody was there, which then shows as `locked` with
+Unlock offered. A prompt that times out with nobody at the Mac counts
+as a dismissal on purpose: not remembering it would let each agent retry
+hold the account's gate for another 60s prompt. Settings never reads a store secret on open or on a save
+(only Test access does), so neither ever prompts.
+
+**Prefetch.** Once a spawn's broker is up, `sandbox::start_broker_for`
+(agents and shells alike) warms the cache for the role's non-Keychain
+secrets on a background thread (`store::prefetch`), so 1Password's prompt
+shows while the user watches the task start, not in the middle of the
+agent's first request. A failed prefetch only logs its status; the
+request path reports the real one. A dismissed prompt stops the rest of
+that store's secrets through the gate.
+
+**A 1Password read** is a child `op read --account <id> --no-newline
+<ref>` with stdin null, PATH set to the system dirs only
+(`/usr/bin:/bin:/usr/sbin:/sbin`, so nothing op runs comes from a dir a
+cage can write) and every `OP_*` var removed. op itself is looked for on
+the shell's PATH (`shell_env::resolved_path`), then
+`/opt/homebrew/bin/op`, `/usr/local/bin/op`. Termic runs op uncaged, and
+a cage can write wherever its allow paths say: `~/.local/bin`,
+`~/.cargo/bin`, the shell rc files that order PATH, a user-owned
+`/opt/homebrew`, anything a user or agent allow adds. So no check on the
+file where it is can be trusted at exec time: a genuine signed copy
+passes, then a script is renamed over it. Each candidate is copied into
+Termic's data dir instead (`op-verified/`, 0700), which every cage is
+denied read and write, and the copy is what is checked and run
+(`trusted_copy`): it must be 1Password's own by code signature
+(`signed_by_1password`: Apple-anchored, team `2BUA8C4S2C`, identifier
+`com.1password.op`, every architecture slice), and only a copy that
+passed is ever renamed into place. A refused candidate is skipped, and
+named in the store's error if nothing passes. The answer is kept per
+source file (path, inode, size, mtime, ctime), pass or refusal, so a
+status poll costs a `stat` and a file planted on PATH costs one copy,
+not one per call. A refusal also stands for 60s whatever the file does,
+so touching a planted file (new ctime) cannot buy a copy and a full
+signature hash on every call. A pass is reused only while the copy is
+still the file that passed (inode, size, mtime). The copy is read through
+a 256 MiB cap, so a file that grows while it is copied is bounded too. A
+good `op --version` is kept per copy and mtime. Every call also passes
+`--cache=false`, so values live only in Termic's 60s cache. Off macOS op
+is not looked for at all (`find_op` says not installed): there is no
+signature check to run, and a Docker cage can still write a host dir on
+PATH through a mount, so an op found there would run uncaged on the
+host. Removing the `OP_*` vars
+means a stray
+`OP_SERVICE_ACCOUNT_TOKEN` cannot move it off the app integration. The
+store's account id must be letters and digits (`op_account_ok`), so it
+can never read as a flag. Every op child runs through
+`proc_ctl::run_bounded` (the runner `git_bounded` and the `security`
+read share): its own process group, at most 1 MiB kept per stream,
+done at the child's exit rather than its pipes' EOF (a helper that
+inherited them cannot hold the call open), and past 60s on the app's
+prompt the group is killed and the read is `denied`. op exits
+1 for nearly everything, so `classify` reads the first stderr line
+(timestamp prefix stripped): a dismissed prompt is `denied`, a bad vault,
+item or field is `missing`, not signed in or no app connection is
+`locked`, anything else is `error` with that line capped at 200 chars.
+Its fixtures are synthetic shapes, and the shapes themselves are op 2.x
+as documented, not yet re-measured from a GUI child ("Not measured yet"
+above).
+Store health (`status`) runs `op --version` (2.x required) and `op
+whoami --account <id>`, which does not prompt; unlock runs `op signin
+--account <id>`, which raises the app's approval. Reference-only: Termic
+never writes to 1Password. The e2e build swaps the runner for an
+in-memory fake (`onepassword::fake`) driven by `e2e_onepassword_set`
+(which also clears the cache and the gates) and counted by
+`e2e_onepassword_reads`.
+
 **The Keychain read** (`security-framework`, explicit account, gh's
-`go-keyring-base64:` unwrapped) is cached 60s in memory. gh's items
+`go-keyring-base64:` unwrapped) goes through that cache. gh's items
 (`gh:*` generic passwords) are the exception: they are read through
 `/usr/bin/security find-generic-password -w`, because go-keyring writes
 them with that tool and so their ACL trusts it, not Termic. Read that
@@ -837,7 +1036,16 @@ opens nothing a same-user process could not already do. `security`
 exits with the low byte of the OSStatus (44 is not found). A locked,
 missing or denied item fails closed with a 503 naming the secret, and
 so does a value holding a control character (it would split the header
-it lands in). A pasted value (an API key, or a GitHub token for a secret
+it lands in). The 503's text is one fixed phrase per status: a Keychain
+failure says "the Keychain is locked" and so on, a store's names it
+(`Termic could not read secret "openai": store "1Password · acme" is
+locked.`, `unreadable_reason` in `broker/mod.rs`). Never the provider's
+own error text, which can carry an account email or vault and item
+names. The debug log gets only the status, never that text either: it
+lives in the temp dir, which every cage can read. The reason code stays
+`keychain-unreadable` for every store, since something may already
+match on it. A store secret whose store is gone says so ("its store no
+longer exists"), never blames the Keychain. A pasted value (an API key, or a GitHub token for a secret
 that does not point at a gh login) is written by `secret_store` as a
 generic password `termic:<id>` / `termic`, the only items Termic owns,
 labelled `Termic: <secret name>` (the label is what the access prompt
@@ -1094,5 +1302,5 @@ sits outside the sandbox threat model the same way the MCP endpoint does.
 - Sandbox AuxTerminal, setup, run, or archive scripts.
 - Expose `task_set_sandbox` without SIGKILLing live PTYs by default. `kill_live=false` is an explicit escape hatch with a warning — don't make it the default.
 - Widen `tauri.conf.json`'s CSP without reading "Known gap" above. It applies to the whole webview, not to the component you are working on.
-- Make `~/Library/Keychains` read-only without the Keychain Mach deny (breaks every agent's token refresh), or replace that deny with exec denies on `security` (any Apple binary reads the same items). See "Keychain" above.
+- Make `~/Library/Keychains` read-only without the Keychain Mach deny (breaks every agent's token refresh), or replace that deny with exec denies on `security` (any Apple binary reads the same items). See "Credential stores" above.
 - Give caged agents any path to another agent (control plane, scoped token, notify side channel). See "Settled" above for why the narrow versions fail too.

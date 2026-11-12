@@ -15,7 +15,7 @@ import { Checkbox } from "@/components/ui/Checkbox";
 import { Input } from "@/components/ui/Input";
 import { PopoverContent, PopoverRoot, PopoverTrigger } from "@/components/ui/Popover";
 import { cn } from "@/lib/utils";
-import { ENV_GUARD_BUILTIN } from "./model";
+import { ENV_GUARD_BUILTIN, ENV_GUARD_BUILTIN_PREFIX } from "./model";
 import { Eyebrow, InfoTip } from "./parts";
 
 /** `settingsHighlight` that opens Settings > Secrets on the Env vars tab. */
@@ -79,7 +79,7 @@ export function KeptOutCard({ onAddSecret }: { onAddSecret: (name: string, prese
       <div>
         <Eyebrow className="flex items-center gap-1.5">
           {t("manage.keptOut.title", { n: rows.length })}
-          <InfoTip text={t("manage.keptOut.tip", { names: ENV_GUARD_BUILTIN.join(", ") })} />
+          <InfoTip text={t("manage.keptOut.tip", { names: [...ENV_GUARD_BUILTIN, ...ENV_GUARD_BUILTIN_PREFIX.map(p => `${p}*`)].join(", ") })} />
         </Eyebrow>
         <p className="mt-1 text-[12.5px] text-[var(--color-fg-dim)]">{t("manage.keptOut.intro")}</p>
       </div>

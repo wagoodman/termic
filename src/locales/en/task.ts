@@ -391,7 +391,7 @@ export default {
     offDetail: "not caged",
     monitorDetail: "logs every access, blocks nothing",
     dockerDetail: "inside a container",
-    kcPendingBanner: "The Keychain block applies when the agent restarts. The running agent can still reach it.",
+    kcPendingBanner: "Blocking credential stores applies when the agent restarts. The running agent can still reach them.",
     notAppliedDocker: "Set, but Docker cannot carry a role yet, so this agent gets no placeholders.",
     allow: "Allow",
     allowFor: "Allow this request for",

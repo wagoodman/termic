@@ -912,6 +912,8 @@ export interface Settings {
   agents: Agent[];
   /** Secrets (Keychain pointers, never values) and roles. secrets.rs. */
   secrets?: SecretDef[];
+  /** Configured stores beside the built-in Keychain. Local to this Mac. */
+  stores?: StoreDef[];
   roles?: Role[];
   /** Kept-out env rules: names the user added or rescoped. env_guard.rs. */
   env_guard?: EnvGuardRule[];
@@ -2381,10 +2383,34 @@ export interface SyncStatus {
 
 // ───────────── Secrets + roles (src-tauri/src/secrets.rs, broker/) ─────────────
 
-/** Where an item IS. "protected" is the data protection keychain (only
- *  Termic's signed build reads it, owned items only); "generic" / "internet"
- *  are the file-based login keychain. */
-export type KeychainKind = "protected" | "generic" | "internet";
+/** Where an item IS, which also picks the provider. "protected" is the data
+ *  protection keychain (only Termic's signed build reads it, owned items
+ *  only); "generic" / "internet" are the file-based login keychain;
+ *  "onepassword" is an `op://` reference in a 1Password store. "unknown" is
+ *  a kind a newer Termic saved (serde `other`): shown, never read. */
+export type ItemKind = "protected" | "generic" | "internet" | "onepassword" | "unknown";
+/** Which secret manager a store talks to (secrets.rs `Provider`). The
+ *  Keychain is built in and never saved, so it is not one. "unknown" is a
+ *  provider a newer Termic saved: listed, never offered for a secret. */
+export type Provider = "onepassword" | "unknown";
+/** One configured account of a provider (secrets.rs `StoreDef`). */
+export interface StoreDef {
+  id: string;
+  /** Display, e.g. `1Password · acme`. */
+  name: string;
+  provider: Provider;
+  /** The provider's account id (`op account list`'s `account_uuid`). */
+  account: string;
+}
+/** One account the 1Password app offers its CLI (`onepassword_accounts`). */
+export interface OnepasswordAccount { id: string; url: string; email: string }
+/** A store's health (broker/store.rs `StoreStatus`). Never a value. */
+export type StoreStatus =
+  | { status: "ready" }
+  | { status: "locked" }
+  | { status: "signed_out" }
+  | { status: "not_installed" }
+  | { status: "error"; detail: string };
 export type SecretRecipe = "github" | "api_key";
 /** How an API key secret reaches tools (secrets.rs `ApiKeyCfg`). */
 export interface ApiKeyCfg {
@@ -2402,11 +2428,15 @@ export interface ApiKeyCfg {
 export interface SecretDef {
   id: string;
   name: string;
-  kind: KeychainKind;
-  /** Keychain service, e.g. `gh:github.com`. */
+  kind: ItemKind;
+  /** Keychain service, e.g. `gh:github.com`. Keychain kinds only, else "". */
   service: string;
-  /** Keychain account, always explicit. */
+  /** Keychain account, always explicit. Keychain kinds only, else "". */
   account: string;
+  /** The `StoreDef.id` a non-Keychain kind reads through. Absent for the Keychain. */
+  store?: string;
+  /** Where in that store: an `op://vault/item/field` URI. */
+  reference?: string;
   recipe: SecretRecipe;
   hosts: string[];
   /** Read when `recipe` is `api_key`. */

@@ -10,85 +10,38 @@
 //! The e2e build keeps Termic-owned items in memory, so a test run never
 //! writes to the login Keychain of whoever runs it.
 
+use super::store::{checked, uncache_service, MAX_VALUE};
 use super::SecretStatus;
-use crate::secrets::{owned_service, KeychainKind, SecretDef, OWNED_ACCOUNT};
+use crate::secrets::{owned_service, ItemKind, SecretDef};
+#[cfg(all(target_os = "macos", not(feature = "e2e")))]
+use crate::secrets::OWNED_ACCOUNT;
+#[cfg(feature = "e2e")]
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+#[cfg(feature = "e2e")]
+use std::sync::Mutex;
+use std::sync::OnceLock;
 
-/// A secret's value. Deliberately no `Debug` / `Display`, so it cannot be
-/// formatted into a `dlog` line or an error by accident.
-pub(crate) struct Secret(String);
-
-impl Secret {
-    #[cfg(test)]
-    pub(crate) fn new(v: String) -> Self { Secret(v) }
-    pub(crate) fn expose(&self) -> &str { &self.0 }
-}
-
-const TTL: Duration = Duration::from_secs(60);
-
-// (kind, service, account): the same name in two stores is two items.
-type Key = (KeychainKind, String, String);
-
-// ponytail: one global map, a few entries at most (one per secret).
-type Cache = Mutex<HashMap<Key, (Instant, Arc<Secret>)>>;
-static CACHE: OnceLock<Cache> = OnceLock::new();
-
-fn cache() -> &'static Cache {
-    CACHE.get_or_init(Default::default)
-}
-
-fn key(s: &SecretDef) -> Key { (s.kind, s.service.clone(), s.account.clone()) }
-
-fn uncache(kind: KeychainKind, service: &str) {
-    cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&(kind, service.to_string(), OWNED_ACCOUNT.to_string()));
-}
-
-/// The value, from a 60s cache or a fresh read. Fails closed with the
-/// status the UI shows.
-pub(crate) fn read(s: &SecretDef) -> Result<Arc<Secret>, SecretStatus> {
-    {
-        let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-        // drop every expired value, not just this one: a deleted secret's
-        // token must not sit in memory until the app exits.
-        c.retain(|_, (at, _)| at.elapsed() < TTL);
-        if let Some((_, v)) = c.get(&key(s)) { return Ok(v.clone()); }
-    }
-    read_fresh(s)
-}
-
-/// Bypasses the cache (Test access), and refreshes it on success.
-pub(crate) fn read_fresh(s: &SecretDef) -> Result<Arc<Secret>, SecretStatus> {
+/// The item's value, read now. The cache in front of it is `store.rs`'s.
+pub(crate) fn read_value(s: &SecretDef) -> Result<String, SecretStatus> {
     if s.service.trim().is_empty() || s.account.trim().is_empty() {
         return Err(SecretStatus::Missing);
     }
-    let v = Arc::new(Secret(unwrap_value(raw_read(s)?)?));
-    cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key(s), (Instant::now(), v.clone()));
-    Ok(v)
+    unwrap_value(raw_read(s)?)
 }
 
 /// gh stores its token through go-keyring, which base64-wraps it.
 fn unwrap_value(raw: Vec<u8>) -> Result<String, SecretStatus> {
     use base64::Engine;
-    let s = String::from_utf8(raw).map_err(|_| SecretStatus::Error("item is not text".into()))?;
-    let s = match s.strip_prefix("go-keyring-base64:") {
+    let raw = match raw.strip_prefix(b"go-keyring-base64:") {
         Some(b) => {
-            let d = base64::engine::general_purpose::STANDARD.decode(b.trim())
-                .map_err(|_| SecretStatus::Error("bad go-keyring encoding".into()))?;
-            String::from_utf8(d).map_err(|_| SecretStatus::Error("item is not text".into()))?
+            let b = std::str::from_utf8(b).map_err(|_| SecretStatus::Error("item is not text".into()))?;
+            base64::engine::general_purpose::STANDARD.decode(b.trim())
+                .map_err(|_| SecretStatus::Error("bad go-keyring encoding".into()))?
         }
-        None => s,
+        None => raw,
     };
-    let s = s.trim().to_string();
-    if s.is_empty() { return Err(SecretStatus::Missing); }
-    // the value lands in a header: a CR or LF would let the item inject more.
-    if s.chars().any(char::is_control) { return Err(SecretStatus::Error("item holds control characters".into())); }
-    Ok(s)
+    checked(raw)
 }
-
-/// Largest value `store` accepts. API keys and tokens are well under this.
-pub(crate) const MAX_VALUE: usize = 16 * 1024;
 
 /// errSecMissingEntitlement: this build is not signed for the data
 /// protection keychain (dev, ad-hoc and contributor builds).
@@ -98,7 +51,7 @@ const MISSING_ENTITLEMENT: i32 = -34018;
 /// and say which store it landed in. There is no way back out except the
 /// broker's own read on the way upstream. `name` becomes the item's label,
 /// which is what macOS's access prompt and Keychain Access show.
-pub(crate) fn store(id: &str, name: &str, value: &str) -> Result<KeychainKind, String> {
+pub(crate) fn store(id: &str, name: &str, value: &str) -> Result<ItemKind, String> {
     let v = value.trim();
     if v.is_empty() { return Err("the value is empty".into()); }
     if v.len() > MAX_VALUE { return Err("the value is too long".into()); }
@@ -106,15 +59,14 @@ pub(crate) fn store(id: &str, name: &str, value: &str) -> Result<KeychainKind, S
     let service = owned_service(id);
     let label = owned_label(id, name);
     let kind = pick_store(
-        raw_store(KeychainKind::Protected, &service, &label, v),
-        || raw_store(KeychainKind::Generic, &service, &label, v),
+        raw_store(ItemKind::Protected, &service, &label, v),
+        || raw_store(ItemKind::Generic, &service, &label, v),
     )
         .map_err(write_err)?;
     // a Replace on a build that writes to the other store leaves one item.
-    let other = if kind == KeychainKind::Protected { KeychainKind::Generic } else { KeychainKind::Protected };
+    let other = if kind == ItemKind::Protected { ItemKind::Generic } else { ItemKind::Protected };
     raw_forget(other, &service);
-    uncache(KeychainKind::Protected, &service);
-    uncache(KeychainKind::Generic, &service);
+    uncache_service(&service);
     Ok(kind)
 }
 
@@ -127,10 +79,10 @@ fn owned_label(id: &str, name: &str) -> String {
 /// Protected when that write worked, the login keychain only when the build
 /// lacks the entitlement. Any other failure is the user's to see: falling
 /// back on, say, a locked keychain would hide it.
-fn pick_store(protected: Result<(), i32>, generic: impl FnOnce() -> Result<(), i32>) -> Result<KeychainKind, i32> {
+fn pick_store(protected: Result<(), i32>, generic: impl FnOnce() -> Result<(), i32>) -> Result<ItemKind, i32> {
     match protected {
-        Ok(()) => Ok(KeychainKind::Protected),
-        Err(MISSING_ENTITLEMENT) => generic().map(|()| KeychainKind::Generic),
+        Ok(()) => Ok(ItemKind::Protected),
+        Err(MISSING_ENTITLEMENT) => generic().map(|()| ItemKind::Generic),
         Err(c) => Err(c),
     }
 }
@@ -146,10 +98,10 @@ fn write_err(code: i32) -> String {
 /// caller may not know the kind). A missing item is fine.
 pub(crate) fn forget(id: &str) {
     let service = owned_service(id);
-    for kind in [KeychainKind::Protected, KeychainKind::Generic] {
+    for kind in [ItemKind::Protected, ItemKind::Generic] {
         raw_forget(kind, &service);
-        uncache(kind, &service);
     }
+    uncache_service(&service);
 }
 
 /// Whether this build may use the data protection keychain. Asks for an
@@ -177,32 +129,32 @@ fn raw_probe_protected() -> Result<(), i32> { Err(MISSING_ENTITLEMENT) }
 // ponytail: the fake ignores the kind on read (see raw_read), so a seeded
 // `generic` owned secret still reads in e2e.
 #[cfg(feature = "e2e")]
-fn fake_store() -> &'static Mutex<HashMap<(KeychainKind, String), String>> {
-    static FAKE: OnceLock<Mutex<HashMap<(KeychainKind, String), String>>> = OnceLock::new();
+fn fake_store() -> &'static Mutex<HashMap<(ItemKind, String), String>> {
+    static FAKE: OnceLock<Mutex<HashMap<(ItemKind, String), String>>> = OnceLock::new();
     FAKE.get_or_init(Default::default)
 }
 
 #[cfg(feature = "e2e")]
-fn raw_store(kind: KeychainKind, service: &str, _label: &str, v: &str) -> Result<(), i32> {
+fn raw_store(kind: ItemKind, service: &str, _label: &str, v: &str) -> Result<(), i32> {
     fake_store().lock().unwrap_or_else(|e| e.into_inner()).insert((kind, service.into()), v.into());
     Ok(())
 }
 
 #[cfg(feature = "e2e")]
-fn raw_forget(kind: KeychainKind, service: &str) {
+fn raw_forget(kind: ItemKind, service: &str) {
     fake_store().lock().unwrap_or_else(|e| e.into_inner()).remove(&(kind, service.to_string()));
 }
 
 #[cfg(all(target_os = "macos", not(feature = "e2e")))]
-fn owned_options(kind: KeychainKind, service: &str) -> security_framework::passwords::PasswordOptions {
+fn owned_options(kind: ItemKind, service: &str) -> security_framework::passwords::PasswordOptions {
     let mut o = security_framework::passwords::PasswordOptions::new_generic_password(service, OWNED_ACCOUNT);
     // not synchronizable: an agent-scoped token has no business on a phone.
-    if kind == KeychainKind::Protected { o.use_protected_keychain(); }
+    if kind == ItemKind::Protected { o.use_protected_keychain(); }
     o
 }
 
 #[cfg(all(target_os = "macos", not(feature = "e2e")))]
-fn raw_store(kind: KeychainKind, service: &str, label: &str, v: &str) -> Result<(), i32> {
+fn raw_store(kind: ItemKind, service: &str, label: &str, v: &str) -> Result<(), i32> {
     let set = || {
         let mut o = owned_options(kind, service);
         o.set_label(label);
@@ -221,17 +173,17 @@ fn raw_store(kind: KeychainKind, service: &str, label: &str, v: &str) -> Result<
 }
 
 #[cfg(all(target_os = "macos", not(feature = "e2e")))]
-fn raw_forget(kind: KeychainKind, service: &str) {
+fn raw_forget(kind: ItemKind, service: &str) {
     let _ = security_framework::passwords::delete_generic_password_options(owned_options(kind, service));
 }
 
 #[cfg(all(not(target_os = "macos"), not(feature = "e2e")))]
-fn raw_store(_kind: KeychainKind, _service: &str, _label: &str, _v: &str) -> Result<(), i32> {
+fn raw_store(_kind: ItemKind, _service: &str, _label: &str, _v: &str) -> Result<(), i32> {
     Err(-4) // errSecUnimplemented
 }
 
 #[cfg(all(not(target_os = "macos"), not(feature = "e2e")))]
-fn raw_forget(_kind: KeychainKind, _service: &str) {}
+fn raw_forget(_kind: ItemKind, _service: &str) {}
 
 /// Map a Security.framework OSStatus to what the UI shows.
 pub(crate) fn status_for(code: i32) -> SecretStatus {
@@ -250,7 +202,7 @@ pub(crate) fn status_for(code: i32) -> SecretStatus {
 #[cfg(feature = "e2e")]
 fn fake_read(s: &SecretDef) -> Result<Vec<u8>, SecretStatus> {
     let fake = fake_store().lock().unwrap_or_else(|e| e.into_inner());
-    [KeychainKind::Protected, KeychainKind::Generic].iter()
+    [ItemKind::Protected, ItemKind::Generic].iter()
         .find_map(|k| fake.get(&(*k, s.service.clone())))
         .map(|v| v.clone().into_bytes()).ok_or(SecretStatus::Missing)
 }
@@ -261,20 +213,20 @@ fn raw_read(s: &SecretDef) -> Result<Vec<u8>, SecretStatus> {
     if s.service.starts_with(crate::secrets::OWNED_SERVICE_PREFIX) {
         return fake_read(s);
     }
-    if s.kind == KeychainKind::Generic && s.service.starts_with("gh:") {
+    if s.kind == ItemKind::Generic && s.service.starts_with("gh:") {
         return read_via_security(s);
     }
     use security_framework::os::macos::passwords::{SecAuthenticationType, SecProtocolType};
     use security_framework::passwords::{self, PasswordOptions};
     let r = match s.kind {
-        KeychainKind::Generic => passwords::get_generic_password(&s.service, &s.account),
-        KeychainKind::Protected => {
+        ItemKind::Generic => passwords::get_generic_password(&s.service, &s.account),
+        ItemKind::Protected => {
             let mut o = PasswordOptions::new_generic_password(&s.service, &s.account);
             o.use_protected_keychain();
             passwords::generic_password(o)
         }
-        KeychainKind::Unknown => return Err(SecretStatus::Error("saved by a newer Termic".into())),
-        KeychainKind::Internet => {
+        ItemKind::Unknown | ItemKind::Onepassword => return Err(SecretStatus::Error("not a Keychain item".into())),
+        ItemKind::Internet => {
             // git's osxkeychain helper stores server + account (+ protocol);
             // match on those two only, never path / auth type, which the
             // stock constructor would pin.
@@ -297,11 +249,16 @@ fn raw_read(s: &SecretDef) -> Result<Vec<u8>, SecretStatus> {
 // stores base64, so gh's never has any.
 #[cfg(target_os = "macos")]
 fn read_via_security(s: &SecretDef) -> Result<Vec<u8>, SecretStatus> {
-    let out = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", &s.service, "-a", &s.account, "-w"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| SecretStatus::Error(format!("could not run security: {e}")))?;
+    use crate::proc_ctl::{run_bounded, BoundedErr};
+    // bounded: a read runs under the item's cache slot, so a hung
+    // `security` would otherwise hang every later read of that item.
+    let mut cmd = crate::proc_ctl::command("/usr/bin/security");
+    cmd.args(["find-generic-password", "-s", &s.service, "-a", &s.account, "-w"]);
+    let out = run_bounded(cmd, std::time::Duration::from_secs(60), super::store::MAX_VALUE as u64 * 4).map_err(|e| match e {
+        BoundedErr::Io(e) => SecretStatus::Error(format!("could not run security: {e}")),
+        // sat on a locked keychain's password sheet: the same as op's.
+        BoundedErr::Timeout(_) => SecretStatus::Locked,
+    })?;
     match out.status.code() {
         Some(0) => Ok(out.stdout),
         Some(c) => Err(security_exit_status(c)),
@@ -381,8 +338,8 @@ mod tests {
 
     #[test]
     fn store_falls_back_only_on_missing_entitlement() {
-        assert_eq!(pick_store(Ok(()), || panic!("no second write")), Ok(KeychainKind::Protected));
-        assert_eq!(pick_store(Err(-34018), || Ok(())), Ok(KeychainKind::Generic));
+        assert_eq!(pick_store(Ok(()), || panic!("no second write")), Ok(ItemKind::Protected));
+        assert_eq!(pick_store(Err(-34018), || Ok(())), Ok(ItemKind::Generic));
         assert_eq!(pick_store(Err(-34018), || Err(-25308)), Err(-25308));
         // a locked keychain is the user's to see, not a reason to move stores
         assert_eq!(pick_store(Err(-25308), || panic!("no fallback")), Err(-25308));
@@ -391,6 +348,6 @@ mod tests {
     #[test]
     fn empty_service_or_account_never_reads() {
         let s = SecretDef { service: "gh:github.com".into(), ..Default::default() };
-        assert_eq!(read_fresh(&s).err(), Some(SecretStatus::Missing));
+        assert_eq!(read_value(&s).err(), Some(SecretStatus::Missing));
     }
 }

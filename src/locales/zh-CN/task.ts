@@ -383,7 +383,7 @@ export default {
     offDetail: "未隔离",
     monitorDetail: "记录每次访问，不拦截任何内容",
     dockerDetail: "在容器内",
-    kcPendingBanner: "钥匙串阻止将在智能体重启后生效。正在运行的智能体仍可访问钥匙串。",
+    kcPendingBanner: "阻止凭据存储将在智能体重启后生效。正在运行的智能体仍可访问它们。",
     notAppliedDocker: "已设置，但 Docker 暂不支持角色，因此此智能体不会获得占位符。",
     allow: "允许",
     allowFor: "允许此请求的范围",

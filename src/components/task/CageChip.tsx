@@ -25,6 +25,8 @@ import { useApp } from "@/store/app";
 import { useUI } from "@/store/ui";
 import { usePrefs } from "@/store/prefs";
 import { useSecrets } from "@/store/secrets";
+import { StoreBadge } from "@/components/secretsUi/StoreBadge";
+import { PROVIDERS, storeOf, storesNeedingYou, type UiStore } from "@/lib/stores";
 
 export type CageTask = Pick<Task, "id" | "project_id" | "name" | "branch"> & Partial<Omit<Task, "id" | "project_id" | "name" | "branch">>;
 
@@ -55,6 +57,7 @@ export function CageChip({ task, sandboxWarning, total, kcOpen, counts, shellCou
   // the store block's state, for specs: a pending block reads "restart to
   // apply" on the chip too.
   const kcState = keychainBlocked(task) && kcOpen !== null ? (kcOpen > 0 ? "pending" : "blocked") : undefined;
+  const needYou = useStoresNeedingYou(r?.applied ? r.role : null, open);
   const modeLabel = st.mode === "docker" ? t("cage.modeDocker")
     : st.mode === "off" ? t("footer.sandboxOff")
     : sandboxModeText(st.mode, tChrome).shortLabel;
@@ -95,6 +98,9 @@ export function CageChip({ task, sandboxWarning, total, kcOpen, counts, shellCou
               <KeyRound className="h-3.5 w-3.5 shrink-0" style={{ color: suspicious ? "var(--color-err)" : r.applied ? roleColour(r.role.colour) : "var(--color-warn)" }} />
               <span className={cn("whitespace-nowrap @max-[560px]:hidden", !r.applied && "text-[var(--color-warn)] line-through")}>{r.role.name}</span>
             </>)}
+            {needYou.length > 0 && (
+              <span data-testid="secrets-chip-stores" className="whitespace-nowrap text-[var(--color-warn)]">· {needYou.length === 1 ? tS("task.chipStores_one", { count: 1 }) : tS("task.chipStores_other", { count: needYou.length })}</span>
+            )}
             {noSecrets && (<>
               <span className="text-[var(--color-fg-faint)]">·</span>
               <span data-testid="cage-chip-no-secrets" className="whitespace-nowrap text-[var(--color-fg-faint)] @max-[560px]:hidden">{tS("task.noSecrets")}</span>
@@ -105,7 +111,7 @@ export function CageChip({ task, sandboxWarning, total, kcOpen, counts, shellCou
           </button>
         </PopoverTrigger>
         <PopoverContent align="end" className="w-[440px] max-w-[calc(100vw-2rem)] p-0 text-[12.5px]">
-          {open && <CageSettings task={task} st={st} close={() => setOpen(false)} />}
+          {open && <CageSettings task={task} st={st} needYou={needYou} close={() => setOpen(false)} />}
         </PopoverContent>
       </PopoverRoot>
       {tail && (
@@ -135,6 +141,27 @@ export function CageChip({ task, sandboxWarning, total, kcOpen, counts, shellCou
   );
 }
 
+/** The stores the running role reads through that need you (locked, signed
+ *  out), Keychain excluded. Asked on mount and on each open, never polled:
+ *  each ask runs the provider's CLI. */
+function useStoresNeedingYou(role: Role | null, open: boolean): UiStore[] {
+  const secrets = useSecrets(s => s.secrets);
+  const stores = useSecrets(s => s.stores);
+  const status = useSecrets(s => s.storeStatus);
+  const usesStore = !!role && role.secrets.some(id => {
+    const sec = secrets.find(x => x.id === id);
+    return !!sec && storeOf(sec, stores)?.kind !== "keychain";
+  });
+  // once on mount, then on each open; a close is not a reason to ask.
+  const asked = useRef(false);
+  useEffect(() => {
+    if (!usesStore || (asked.current && !open)) return;
+    asked.current = true;
+    void useSecrets.getState().refreshStoreStatus();
+  }, [usesStore, open]);
+  return storesNeedingYou(role, secrets, stores, status);
+}
+
 /** Allow-lists for a cage turned on from scratch: the global + project
  *  defaults (same seeding as TaskSandboxDialog.chooseMode), or the task's
  *  own when it has any. */
@@ -159,7 +186,7 @@ const MODES: SandboxMode[] = ["off", "monitor", "enforce-fs", "enforce"];
  *  thing, each led by the glyph the chip and the sidebar already use. Edits
  *  are a draft until Save or Save & restart, like the Sandbox dialog;
  *  Docker switches at once with its own confirm, as it does there. */
-function CageSettings({ task, st, close }: { task: CageTask; st: CageChipState; close: () => void }) {
+function CageSettings({ task, st, needYou, close }: { task: CageTask; st: CageChipState; needYou: UiStore[]; close: () => void }) {
   const { t } = useTranslation("task");
   const { t: tS } = useTranslation("secrets");
   const { t: tD } = useTranslation("dialogs");
@@ -179,6 +206,12 @@ function CageSettings({ task, st, close }: { task: CageTask; st: CageChipState; 
   };
   const [draft, setDraft] = useState<Draft>(saved);
   const [busy, setBusy] = useState(false);
+  const storeStatus = useSecrets(s => s.storeStatus);
+  const [unlocking, setUnlocking] = useState<string | null>(null);
+  async function unlock(id: string) {
+    setUnlocking(id);
+    try { await useSecrets.getState().unlockStore(id); } finally { setUnlocking(null); }
+  }
 
   // Docker is offered once Settings has it on AND an image is built.
   const [dockerOffered, setDockerOffered] = useState(false);
@@ -408,6 +441,28 @@ function CageSettings({ task, st, close }: { task: CageTask; st: CageChipState; 
             {t("cage.roleFix")}
           </button>
         </Note>
+      )}
+      {needYou.length > 0 && (
+        <div data-testid="secrets-stores-need-you">
+          {needYou.map(s => {
+            const status = storeStatus[s.id];
+            const action = status && PROVIDERS[s.kind]?.action[status.status];
+            return row(
+              <StoreBadge kind={s.kind} className="h-4 w-5 text-[9.5px]" />,
+              <span data-store-id={s.id} data-status={status?.status}>{s.name}</span>,
+              <span className="text-[var(--color-warn)]" title={status?.status === "error" ? status.detail : undefined}>
+                {tS(`task.storeStatus.${status?.status ?? "error"}`, { store: s.name })}
+              </span>,
+              action ? (
+                <button type="button" data-testid="secrets-store-unlock" disabled={unlocking === s.id} onClick={() => void unlock(s.id)}
+                  className="shrink-0 rounded border border-[var(--color-border)] px-2 py-0.5 text-[11.5px] text-[var(--color-fg-dim)] hover:text-[var(--color-fg)] disabled:opacity-50">
+                  {unlocking === s.id ? "…" : tS(`task.storeAction.${action}`)}
+                </button>
+              ) : null,
+              "secrets-store-row",
+            );
+          })}
+        </div>
       )}
       {roleTurnedCageOn && <Note testId="cage-role-cage-note">{t("cage.roleTurnsCageOn")}</Note>}
       {roleDropped && <Note testId="cage-role-dropped" warn>{t("cage.roleDropped", { role: savedRoleName })}</Note>}

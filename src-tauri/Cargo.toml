@@ -186,6 +186,10 @@ core-foundation = "0.9"
 # the tree via rustls-platform-verifier, so this adds no build time.
 # OSX_10_15 unlocks the data protection keychain (`use_protected_keychain`).
 security-framework = { version = "3", features = ["OSX_10_15"] }
+# security-framework 3's CF types (the CFURL `SecStaticCode::from_path`
+# takes, for the op signature check). Already in the tree through it; the
+# direct `core-foundation` above stays on font-kit's 0.9.
+core-foundation-010 = { package = "core-foundation", version = "0.10" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5.15", features = ["blocking-api"] }

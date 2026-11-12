@@ -1538,3 +1538,39 @@ loop does with such an exception. If a crash still reads
 method (a tao view or delegate callback), not through `sendEvent:`.
 
 - **A second copy of another machine's state goes stale, and nothing notices.** Two Queued bugs in one day: the phone kept its own list of prompts it had queued and cleared one only when the transcript showed the same text, so a mismatch stayed on screen for good; and the desktop rebuilt Claude's queue from its `queue-operation` log lines, which drift (a `dequeue` names nothing, a `remove`'s text can differ from its `enqueue`, `popAll` was unhandled), so long sessions piled up prompts Claude had long since taken. Rules: do not mirror state you cannot reconcile with its owner (the phone's queue was deleted, not patched); cross-check a reconstruction against a signal you already trust (the phone shows Queued only while the agent is mid-turn, because Claude drains its queue when a turn ends); and test a reader of an undocumented format against real data, not only the shapes you know: `make transcript-audit` runs `termic-remote`'s transcript reader over this machine's Claude sessions and fails on an unknown queue operation or a sent prompt still shown as queued. Run it after a Claude Code update. It reads real transcripts, so it is local only and prints paths and counts, never text.
+
+## Broker and cage tests fail when cargo runs inside a caged Termic task
+
+Observed 2026-11-08 from an agent in an Enforce FS task with the Keychain
+blocked. The cause is the likely one below, but no control has been run
+yet (the same tests from an uncaged terminal), so treat it as unconfirmed:
+
+- Every broker test that mints a spawn dir (`broker::new_spawn_dir`, so
+  `start_with` and everything built on it) panics with `Operation not
+  permitted (os error 1)`. Likely the cage: every caged profile denies
+  `/private/tmp/termic-<uid>` and re-opens only its own spawn's dir
+  (sandbox.md "Credential broker").
+- `keychain_block_cuts_off_the_keychain_in_the_cage` fails its control
+  ("without the file denies the cage should read it"). Likely the outer
+  task's Keychain block, which a nested cage cannot undo.
+- `config_sync`'s `a_hung_network_op_is_killed_at_the_deadline` took about
+  30s instead of under 10s. Likely cause, measured 2026-11-11 from the same
+  kind of task: `kill(-pgid, SIGKILL)` there kills the group's leader but
+  not the leader's children (`kill` reports success; `pkill` on the child
+  gets EPERM), and the old runner waited for the pipes' EOF, which the
+  surviving child held. `proc_ctl::run_bounded` now ends at the leader's
+  exit and keeps what was read after a short grace, so it finishes in
+  about 4s even there. The uncaged control has not been run. It sees
+  that exit with `waitid(WNOWAIT)` and reaps only after the group kill:
+  a reaped leader's pid can be reused, and on Windows the tree kill
+  starts at that pid.
+- Nested `sandbox-exec` fails outright (`sandbox_apply: Operation not
+  permitted`), so every test that renders a profile and runs it in a cage
+  skips or fails, `onepassword_block_cuts_off_op_in_the_cage` included.
+  It parses and type-checks the profile before that, though (a bad
+  filter exits 65 with the offending form), so a test that only needs
+  "does it compile" can tell the two apart: `blocked_profiles_compile`.
+- `docker::tests` fail the same way (EPERM on their temp files).
+
+Before reading any of these as a regression, run them from an uncaged
+terminal (the AuxTerminal, or a task with the sandbox Off).

@@ -7,7 +7,11 @@ them, not this doc. What is still an idea, with no tracking issue: oras
 and registry tokens, AWS SigV4, Docker mode, other credential kinds, and
 rewriting credential-minting responses. The gh and git sections below are
 the original spikes, kept for their measurements. Resolved open
-questions are marked as such.
+questions are marked as such. Where this doc says a secret is one
+Keychain item, that is no longer the whole model: a secret can also
+point at a 1Password item through a store (see
+[data-model.md](../data-model.md) "Secrets and roles" and sandbox.md
+"Secret stores").
 
 **Superseded below, read sandbox.md instead:** "Which role a task gets"
 (a task's role is now its own, seeded once at creation from the project

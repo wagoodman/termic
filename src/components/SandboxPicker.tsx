@@ -14,6 +14,7 @@ import { SEATBELT_AVAILABLE } from "@/lib/platform";
 import { Checkbox } from "@/components/ui/Checkbox";
 import { InfoTip } from "@/components/ui/InfoTip";
 import { SANDBOX_PRESETS, presetHint, presetLabel, type SandboxPreset } from "@/lib/sandboxPresets";
+import { KEYCHAIN_STORE, PROVIDERS } from "@/lib/stores";
 
 /** Row-major order: OFF / ENFORCING (FS) on top, MONITORING / ENFORCING
  *  below, DOCKER on its own row - it's a different MECHANISM, not another
@@ -247,7 +248,8 @@ export function SandboxPicker({
   );
 }
 
-/** The per-task Keychain block checkbox. Shared by New Task, Schedule (new
+/** The per-task credential store block checkbox (the Keychain and every
+ *  provider in stores.ts; the saved field keeps its Keychain name). Shared by New Task, Schedule (new
  *  parent), Sandbox and Edit, so none can set an enforcing mode without
  *  showing it; callers render it only for enforce / enforce-fs. `compact`
  *  matches the compact SandboxPicker it sits under (the create dialogs
@@ -271,17 +273,32 @@ export function KeychainBlockField({ checked, onChange, compact = false, tip = f
     );
   }
   return (
-    <label className={cn("flex cursor-pointer items-start select-none", compact ? "gap-2" : "gap-3")}>
-      <Checkbox checked={checked} onChange={onChange} data-testid="sandbox-block-keychain" />
-      <div className="flex flex-col">
-        <span className={cn("font-medium text-[var(--color-fg)]", compact ? "text-[12.5px]" : "text-[13.5px]")}>
-          {t("taskSandbox.blockKeychainLabel")}
-        </span>
-        <span className={cn("text-[var(--color-fg-dim)]", compact ? "text-[11px]" : "mt-1 text-[12.5px] leading-relaxed")}>
-          {t("taskSandbox.blockKeychainHint")}
-        </span>
-      </div>
-    </label>
+    <div className="flex flex-col">
+      <label className={cn("flex cursor-pointer items-start select-none", compact ? "gap-2" : "gap-3")}>
+        <Checkbox checked={checked} onChange={onChange} data-testid="sandbox-block-keychain" />
+        <div className="flex flex-col">
+          <span className={cn("font-medium text-[var(--color-fg)]", compact ? "text-[12.5px]" : "text-[13.5px]")}>
+            {t("taskSandbox.blockKeychainLabel")}
+          </span>
+          <span className={cn("text-[var(--color-fg-dim)]", compact ? "text-[11px]" : "mt-1 text-[12.5px] leading-relaxed")}>
+            {t("taskSandbox.blockKeychainHint")}
+          </span>
+        </div>
+      </label>
+      {/* outside the label, so opening it never toggles the box. One line
+          per provider block, from the store table. */}
+      <details data-testid="sandbox-block-details" className={cn("text-[var(--color-fg-dim)]", compact ? "ml-6 text-[11px]" : "ml-8 mt-1 text-[12px]")}>
+        <summary className="cursor-pointer select-none hover:text-[var(--color-fg)]">{t("taskSandbox.blocksSummary")}</summary>
+        <ul className="mt-1 list-disc pl-4">
+          {Object.entries(PROVIDERS).flatMap(([kind, p]) => p.blocks.map(k => (
+            <li key={k}>{t("taskSandbox.blockLine", {
+              provider: kind === KEYCHAIN_STORE ? t("secrets:manage.stores.keychainName") : p.label,
+              what: t(`secrets:manage.stores.blocks.${k}`),
+            })}</li>
+          )))}
+        </ul>
+      </details>
+    </div>
   );
 }
 

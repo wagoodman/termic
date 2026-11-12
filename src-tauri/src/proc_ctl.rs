@@ -322,3 +322,186 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     crate::appimage_env::scrub(&mut cmd);
     cmd
 }
+
+/// A finished `run_bounded` child.
+pub struct Bounded {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum BoundedErr {
+    /// It never started (`NotFound` when the binary is gone), or waiting on
+    /// it failed.
+    Io(std::io::Error),
+    /// Past the deadline: its group was killed. What it wrote to stderr.
+    Timeout(Vec<u8>),
+}
+
+/// Run `cmd` with stdin null, in its own group, killed with that group past
+/// `timeout`. Each stream keeps at most `cap` bytes; the rest is drained and
+/// dropped, so a chatty child never blocks on a full pipe.
+///
+/// Completion is the child's exit, not its pipes' EOF: a descendant that
+/// inherited them (a helper daemon) would otherwise hold every call to the
+/// deadline. Past exit the pipes get `GRACE` to close, then the group is
+/// killed, and after one more `GRACE` whatever was read is kept even if a
+/// straggler outlived the kill (it left the group, or a cage would not let
+/// the signal through). A waiter thread blocks on `wait()` and the caller on
+/// a channel, never a sleep poll (performance.md, bear trap 9).
+pub fn run_bounded(mut cmd: std::process::Command, timeout: std::time::Duration, cap: u64) -> Result<Bounded, BoundedErr> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
+    const GRACE: Duration = Duration::from_secs(2);
+    // None once collected: a straggler still writing is drained and dropped.
+    type Drained = (Arc<Mutex<Option<Vec<u8>>>>, mpsc::Receiver<()>);
+    // the buffer is shared, not sent at EOF, so a pipe held open past the
+    // grace still hands back what it already said.
+    // ponytail: a drain whose pipe a straggler holds forever blocks in
+    // `read` forever (one thread, one fd). Closing it under a blocked read
+    // is not reliable on macOS; a pipe-closing poll loop is the upgrade.
+    fn drain(r: Option<impl Read + Send + 'static>, cap: usize) -> Drained {
+        let buf = Arc::new(Mutex::new(Some(Vec::new())));
+        let (tx, rx) = mpsc::channel();
+        let b = buf.clone();
+        std::thread::spawn(move || {
+            if let Some(mut r) = r {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match r.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Some(b) = b.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                                let room = cap.saturating_sub(b.len());
+                                b.extend_from_slice(&chunk[..n.min(room)]);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+        (buf, rx)
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    new_group(&mut cmd);
+    let mut child = cmd.spawn().map_err(BoundedErr::Io)?;
+    let pid = child.id() as i32;
+    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
+    let streams = [drain(child.stdout.take(), cap), drain(child.stderr.take(), cap)];
+    // the waiter sees the exit but leaves the child unreaped and hands it
+    // back, so `pid` cannot be reused (unix) and its handle stays open
+    // (Windows) while the group kill below still targets it.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || { let r = exited(&mut child); let _ = tx.send((r, child)); });
+    // both pipes closed within GRACE, else kill the group and give them one
+    // more; then take what each one read.
+    let collect = |streams: [Drained; 2]| {
+        let wait_all = |by: Instant| streams.iter().all(|(_, done)| done.recv_timeout(by.saturating_duration_since(Instant::now())).is_ok());
+        if !wait_all(Instant::now() + GRACE) {
+            signal_group(pid, Sig::Kill);
+            wait_all(Instant::now() + GRACE);
+        }
+        streams.map(|(b, _)| b.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default())
+    };
+    match rx.recv_timeout(timeout) {
+        Ok((Ok(()), mut child)) => {
+            let [stdout, stderr] = collect(streams);
+            let status = child.wait().map_err(BoundedErr::Io)?;
+            Ok(Bounded { status, stdout, stderr })
+        }
+        Ok((Err(e), mut child)) => {
+            let _ = child.wait();
+            Err(BoundedErr::Io(e))
+        }
+        Err(_) => {
+            // the leader too, in case it moved itself out of its group: it
+            // is not reaped yet, so its pid is still its own.
+            signal_group(pid, Sig::Kill);
+            signal_pid(pid, Sig::Kill);
+            let child = rx.recv().ok().map(|(_, c)| c);
+            let [_, stderr] = collect(streams);
+            if let Some(mut c) = child { let _ = c.wait(); }
+            Err(BoundedErr::Timeout(stderr))
+        }
+    }
+}
+
+/// Block until `child` has exited, without reaping it.
+#[cfg(unix)]
+fn exited(child: &mut std::process::Child) -> std::io::Result<()> {
+    loop {
+        // SAFETY: a zeroed siginfo_t is a valid out-param; WNOWAIT leaves
+        // the child waitable, so `Child::wait` still reaps it later.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if r == 0 { return Ok(()); }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted { return Err(e); }
+    }
+}
+
+/// Windows: waiting does not free the pid while `Child` holds its handle.
+#[cfg(not(unix))]
+fn exited(child: &mut std::process::Child) -> std::io::Result<()> {
+    child.wait().map(drop)
+}
+
+#[cfg(all(test, unix))]
+mod bounded_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn sh(script: &str) -> std::process::Command {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", script]);
+        c
+    }
+
+    #[test]
+    fn reports_output_exit_and_null_stdin() {
+        let b = run_bounded(sh("printf v; echo oops >&2; cat; exit 3"), Duration::from_secs(5), 64).unwrap();
+        assert_eq!(b.status.code(), Some(3));
+        assert_eq!(b.stdout, b"v");
+        assert_eq!(String::from_utf8_lossy(&b.stderr).trim(), "oops");
+        assert!(matches!(run_bounded(std::process::Command::new("/nonexistent/x"), Duration::from_secs(1), 64),
+            Err(BoundedErr::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn deadline_kills_the_group() {
+        let t = Instant::now();
+        let r = run_bounded(sh("echo started >&2; sleep 30 & wait"), Duration::from_millis(300), 64);
+        assert!(matches!(r, Err(BoundedErr::Timeout(e)) if e.starts_with(b"started")));
+        assert!(t.elapsed() < Duration::from_secs(8));
+    }
+
+    #[test]
+    fn exit_not_eof_ends_the_run_and_output_is_capped() {
+        // the leader exits while a background child still holds its pipes.
+        let t = Instant::now();
+        let b = run_bounded(sh("head -c 5000 /dev/zero; sleep 30 & exit 0"), Duration::from_secs(20), 100).unwrap();
+        assert!(b.status.success());
+        assert_eq!(b.stdout.len(), 100);
+        assert!(t.elapsed() < Duration::from_secs(10), "waited on the straggler's EOF");
+    }
+
+    #[test]
+    fn output_survives_a_straggler_the_group_kill_cannot_reach() {
+        // the straggler leaves the group (setsid) and holds stdout open past
+        // both graces: the run still ends, with what the leader said.
+        let t = Instant::now();
+        let script = "echo said; perl -MPOSIX -e 'POSIX::setsid(); sleep 8' & exit 0";
+        let b = run_bounded(sh(script), Duration::from_secs(20), 64).unwrap();
+        assert!(b.status.success());
+        assert_eq!(b.stdout, b"said\n");
+        // both graces ran (the straggler really held the pipe), and no more.
+        let took = t.elapsed();
+        assert!(took >= Duration::from_secs(3) && took < Duration::from_secs(7), "{took:?}");
+    }
+}

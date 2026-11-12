@@ -9,7 +9,7 @@ export default {
   seededFromProject: "已按此项目的默认角色为你选好。创建时保存在任务上；之后更改默认值不会影响此任务。",
   seededFromAgent: "已按 {{agent}} 的默认角色为你选好。创建时保存在任务上；之后更改默认值不会影响此任务。",
   disabledNoSeatbelt: "角色需要强制或强制（仅文件系统），此电脑无法运行。",
-  roleSwitchesCage: "选择角色会将此任务切换为强制（仅文件系统）并阻止钥匙串：能访问钥匙串的智能体可以直接读取真实条目。",
+  roleSwitchesCage: "选择角色会将此任务切换为强制（仅文件系统）并阻止凭据存储：能访问钥匙串或密码管理器的智能体可以直接读取真实条目。",
   disabledDocker: "Docker 暂不支持。请在上方选择强制或强制（仅文件系统）来为此任务指定角色。",
 
   secretsForTask: "此任务的机密",
@@ -29,8 +29,17 @@ export default {
 
   keyTip: "机密角色：{{role}}",
   keySuspiciousTip: "机密角色：{{role}}。此任务中有内容试图滥用机密。",
-  keyUnappliedTip: "已设置机密角色 {{role}}，但未生效：此任务未阻止钥匙串，或在 Docker 中运行。",
+  keyUnappliedTip: "已设置机密角色 {{role}}，但未生效：此任务未阻止凭据存储，或在 Docker 中运行。",
 
+  chipStores_one: "{{count}} 个存储需要你处理",
+  chipStores_other: "{{count}} 个存储需要你处理",
+  storeStatus: {
+    locked: "{{store}} 已锁定。下次读取时会请你批准。",
+    signed_out: "{{store}} 在这台 Mac 上未登录。",
+    not_installed: "{{store}} 所需的命令行工具未安装。",
+    error: "无法检查 {{store}}。",
+  },
+  storeAction: { unlock: "解锁", signIn: "登录" },
   pause: "暂停机密",
   resume: "恢复机密",
   pauseTip: "在恢复之前拒绝此任务的所有代管请求。立即生效，无需重启。",

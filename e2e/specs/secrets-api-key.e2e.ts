@@ -120,9 +120,12 @@ describe("settings: API key secrets", () => {
     const hosts = await browser.execute(() =>
       [...document.querySelectorAll('[data-testid="add-secret-hosts"] [data-host]')].map(e => e.getAttribute("data-host")));
     expect(hosts).toEqual(["api.openai.com"]);
-    // the GitHub-only fields are gone
+    // the GitHub-only fields are gone: a key is pasted or comes from a
+    // store, never from gh's login
     expect(await inputValue('[data-testid="add-secret-service"]')).toBeNull();
-    expect(await browser.execute(() => !!document.querySelector('[data-testid="add-secret-source"]'))).toBe(false);
+    expect(await browser.execute(() => !!document.querySelector('[data-testid="add-secret-source-gh"]'))).toBe(false);
+    expect(await browser.execute(() =>
+      document.querySelector('[data-testid="add-secret-source-paste"]')?.getAttribute("aria-pressed"))).toBe("true");
     // this build has the protected keychain, so the dialog says so and the
     // unsigned-build notice stays off the tab.
     await waitForText("Saved to the protected Keychain. Never synced.");
@@ -396,10 +399,10 @@ describe("settings: API key secrets", () => {
 
   it("adds an existing Keychain item as a GitHub secret", async () => {
     await openAdd();
-    await clickPresent('[data-testid="add-secret-source-item"]');
+    await clickPresent('[data-testid="add-secret-source-store"]');
     await waitVisible('[data-testid="add-secret-service"]');
     expect(await browser.execute(() =>
-      document.querySelector('[data-testid="add-secret-source-item"]')?.getAttribute("aria-pressed"))).toBe("true");
+      document.querySelector('[data-testid="add-secret-source-store"]')?.getAttribute("aria-pressed"))).toBe("true");
     // not Termic's to store, so no Saved to line and no value field
     expect(await browser.execute(() => !!document.querySelector('[data-testid="add-secret-saved-to"]'))).toBe(false);
     expect(await inputValue('[data-testid="add-secret-value"]')).toBeNull();

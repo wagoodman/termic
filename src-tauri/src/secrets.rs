@@ -8,18 +8,20 @@
 
 use serde::{Deserialize, Serialize};
 
-/// How the Keychain item is stored, which is also where it is. gh uses a
-/// generic password (`gh:github.com` / account); git's osxkeychain helper an
-/// internet one. Both are in the file-based login keychain. `Protected` is a
-/// generic password in the data protection keychain, only ever an item
-/// Termic wrote (`broker/keychain.rs`).
+/// Where the item lives, which also picks the provider that reads it. gh
+/// uses a generic password (`gh:github.com` / account); git's osxkeychain
+/// helper an internet one. Both are in the file-based login keychain.
+/// `Protected` is a generic password in the data protection keychain, only
+/// ever an item Termic wrote (`broker/keychain.rs`). `Onepassword` is an
+/// `op://` reference read through a 1Password store (`broker/onepassword.rs`).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
-pub enum KeychainKind {
+pub enum ItemKind {
     #[default]
     Generic,
     Internet,
     Protected,
+    Onepassword,
     /// A kind a newer Termic wrote. Parsed instead of failing the whole
     /// settings file (which falls back to defaults), never read.
     #[serde(other)]
@@ -71,6 +73,54 @@ pub struct ApiKeyCfg {
     pub base_url: String,
 }
 
+impl ItemKind {
+    pub fn is_keychain(self) -> bool { matches!(self, ItemKind::Generic | ItemKind::Internet | ItemKind::Protected) }
+}
+
+/// Which secret manager a store talks to.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Onepassword,
+    /// A provider a newer Termic wrote, or none at all. Parsed inert,
+    /// refused by `validate`.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The id the always-present Keychain store goes by in the UI and in
+/// `stores_status`. Never saved in `Settings.stores`.
+pub const KEYCHAIN_STORE: &str = "keychain";
+
+/// One configured account of a provider. Two 1Password accounts are two
+/// stores. The Keychain is built in and never listed here.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct StoreDef {
+    pub id: String,
+    /// Display, e.g. `1Password · acme`.
+    pub name: String,
+    pub provider: Provider,
+    /// The provider's account id (`op account list`'s `account_uuid`).
+    pub account: String,
+}
+
+/// An `op account list` account id: letters and digits only, so it can
+/// never read as a flag or carry anything but the id.
+pub fn op_account_ok(a: &str) -> bool {
+    !a.is_empty() && a.len() <= 64 && a.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// `op://<vault>/<item>/<field>` or `op://<vault>/<item>/<section>/<field>`:
+/// what `op read` takes. No query (`?attribute=`), no empty segment.
+pub fn op_ref_ok(r: &str) -> bool {
+    let Some(rest) = r.strip_prefix("op://") else { return false };
+    let parts: Vec<&str> = rest.split('/').collect();
+    (3..=4).contains(&parts.len())
+        && parts.iter().all(|p| !p.trim().is_empty() && !p.contains('?') && !p.chars().any(char::is_control))
+}
+
 /// Keychain service prefix for items Termic writes itself (a pasted API
 /// key), as opposed to pointing at an item another tool owns.
 pub const OWNED_SERVICE_PREFIX: &str = "termic:";
@@ -84,12 +134,19 @@ pub struct SecretDef {
     pub id: String,
     /// Display name, also what `.termic.yaml` would request it by.
     pub name: String,
-    pub kind: KeychainKind,
-    /// Keychain service, e.g. `gh:github.com`.
+    pub kind: ItemKind,
+    /// Keychain service, e.g. `gh:github.com`. Keychain kinds only.
     pub service: String,
     /// Keychain account. Always explicit: never gh's empty "active" slot, so
-    /// `gh auth switch` on the host cannot change what agents get.
+    /// `gh auth switch` on the host cannot change what agents get. Keychain
+    /// kinds only.
     pub account: String,
+    /// The `StoreDef.id` a non-Keychain kind reads through.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub store: String,
+    /// Where in that store, e.g. an `op://` URI. Non-Keychain kinds only.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reference: String,
     pub recipe: Recipe,
     /// Hosts the real value may be sent to. Exact hostnames.
     pub hosts: Vec<String>,
@@ -286,15 +343,37 @@ pub fn seed_role(project_default: Option<&str>, agent_default: Option<&str>) -> 
 }
 
 /// Save-time checks. Returns the human-readable problems, empty when valid.
-pub fn validate(secrets: &[SecretDef], roles: &[Role]) -> Vec<String> {
+pub fn validate(secrets: &[SecretDef], roles: &[Role], stores: &[StoreDef]) -> Vec<String> {
     let mut out = Vec::new();
+    validate_stores(stores, &mut out);
     let mut names = std::collections::HashSet::new();
     for s in secrets {
         if !names.insert(s.name.trim()) {
             out.push(format!("two secrets are named {}", s.name.trim()));
         }
-        if s.service.trim().is_empty() || s.account.trim().is_empty() {
-            out.push(format!("secret {}: Keychain service and account are both required", s.name));
+        if s.kind.is_keychain() {
+            if s.service.trim().is_empty() || s.account.trim().is_empty() {
+                out.push(format!("secret {}: Keychain service and account are both required", s.name));
+            }
+            // a leftover store or reference would split the item's cache
+            // slot (`store::key`) and say something the read ignores.
+            if !s.store.is_empty() || !s.reference.is_empty() {
+                out.push(format!("secret {}: a Keychain secret has no store or reference", s.name));
+            }
+        } else if s.kind == ItemKind::Onepassword {
+            match stores.iter().find(|st| st.id == s.store) {
+                None => out.push(format!("secret {}: store \"{}\" does not exist", s.name, s.store)),
+                Some(st) if st.provider != Provider::Onepassword => {
+                    out.push(format!("secret {}: store {} is not a 1Password store", s.name, st.name));
+                }
+                Some(_) => {}
+            }
+            if !op_ref_ok(&s.reference) {
+                out.push(format!("secret {}: the reference must look like op://vault/item/field", s.name));
+            }
+            if !s.service.is_empty() || !s.account.is_empty() {
+                out.push(format!("secret {}: a 1Password secret has no Keychain service or account", s.name));
+            }
         }
         if s.hosts.is_empty() {
             out.push(format!("secret {}: needs at least one host", s.name));
@@ -302,14 +381,14 @@ pub fn validate(secrets: &[SecretDef], roles: &[Role]) -> Vec<String> {
         if !id_ok(&s.id) {
             out.push(format!("secret {}: bad id", s.name));
         }
-        if s.recipe == Recipe::Unknown || s.kind == KeychainKind::Unknown {
+        if s.recipe == Recipe::Unknown || s.kind == ItemKind::Unknown {
             out.push(format!("secret {}: saved by a newer Termic, remove it or update Termic", s.name));
         }
         for h in s.hosts.iter().filter(|h| !host_ok(h)) {
             out.push(format!("secret {}: \"{h}\" is not a host name like api.github.com", s.name));
         }
         // a protected item is one Termic wrote; nothing else lives there.
-        if s.kind == KeychainKind::Protected && !s.is_owned() {
+        if s.kind == ItemKind::Protected && !s.is_owned() {
             out.push(format!("secret {}: only a value Termic stored can be in the protected Keychain", s.name));
         }
         if s.recipe == Recipe::ApiKey {
@@ -342,6 +421,30 @@ pub fn validate(secrets: &[SecretDef], roles: &[Role]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Store ids are plain and unique, never the Keychain's, and name a provider
+/// this build knows.
+fn validate_stores(stores: &[StoreDef], out: &mut Vec<String>) {
+    let mut ids = std::collections::HashSet::new();
+    for st in stores {
+        if !id_ok(&st.id) || st.id == KEYCHAIN_STORE {
+            out.push(format!("store {}: bad id", st.name));
+        }
+        if !ids.insert(st.id.as_str()) {
+            out.push(format!("two stores have the id {}", st.id));
+        }
+        if st.name.trim().is_empty() {
+            out.push(format!("store {}: needs a name", st.id));
+        }
+        if st.provider == Provider::Unknown {
+            out.push(format!("store {}: saved by a newer Termic, remove it or update Termic", st.name));
+        } else if st.account.trim().is_empty() {
+            out.push(format!("store {}: needs an account", st.name));
+        } else if st.provider == Provider::Onepassword && !op_account_ok(&st.account) {
+            out.push(format!("store {}: bad account id", st.name));
+        }
+    }
 }
 
 /// A rule must say what it matches: an empty method list matches nothing
@@ -503,9 +606,11 @@ pub struct SecretExposure {
     pub prefix: &'static str,
 }
 
-/// Longest first, so `sk-ant-` wins over `sk-`. GitHub tokens, then the
-/// API keys an API key secret exists to keep out of an agent's env.
-const TOKEN_PREFIXES: &[&str] = &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-ant-", "sk-proj-", "sk-"];
+/// Longest first, so `sk-ant-` wins over `sk-`. GitHub tokens, the API
+/// keys an API key secret exists to keep out of an agent's env, then a
+/// 1Password service account token (reads every vault it was granted, with
+/// no app prompt).
+const TOKEN_PREFIXES: &[&str] = &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-ant-", "sk-proj-", "sk-", "ops_"];
 
 /// The token prefix `value` carries, if it looks like a real token: a known
 /// prefix followed by at least 20 token characters. A placeholder,
@@ -514,7 +619,9 @@ pub fn token_prefix(value: &str) -> Option<&'static str> {
     let v = value.trim();
     let p = TOKEN_PREFIXES.iter().find(|p| v.starts_with(**p))?;
     let rest = &v[p.len()..];
-    (rest.len() >= 20 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')).then_some(*p)
+    // `ops_` is followed by base64, which can carry `+/=`.
+    let b64 = *p == "ops_";
+    (rest.len() >= 20 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || (b64 && "+/=".contains(c)))).then_some(*p)
 }
 
 /// Every real-looking token in the agents' configured env. `agents` is
@@ -556,17 +663,17 @@ mod tests {
     fn api_key_secrets_validate() {
         let ok = openai("k1");
         assert!(ok.is_owned());
-        assert!(validate(std::slice::from_ref(&ok), &[]).is_empty(), "{:?}", validate(std::slice::from_ref(&ok), &[]));
+        assert!(validate(std::slice::from_ref(&ok), &[], &[]).is_empty(), "{:?}", validate(std::slice::from_ref(&ok), &[], &[]));
         // no base URL at all is fine (proxy delivery only)
         let mut bare = ok.clone();
         bare.api.base_url_env.clear();
         bare.api.base_url.clear();
-        assert!(validate(&[bare], &[]).is_empty());
+        assert!(validate(&[bare], &[], &[]).is_empty());
 
         let bad = |f: fn(&mut SecretDef), needle: &str| {
             let mut s = openai("k1");
             f(&mut s);
-            let errs = validate(&[s], &[]);
+            let errs = validate(&[s], &[], &[]);
             assert!(errs.iter().any(|e| e.contains(needle)), "{needle}: {errs:?}");
         };
         bad(|s| s.api.header = "Host".into(), "cannot carry");
@@ -587,7 +694,7 @@ mod tests {
         other.api.base_url_env.clear();
         other.api.base_url.clear();
         let role = Role { id: "r".into(), name: "R".into(), secrets: vec!["k1".into(), "k2".into()], ..Default::default() };
-        let errs = validate(&[openai("k1"), other], &[role]);
+        let errs = validate(&[openai("k1"), other], &[role], &[]);
         assert!(errs.iter().any(|e| e.contains("both set OPENAI_API_KEY")), "{errs:?}");
     }
 
@@ -597,15 +704,15 @@ mod tests {
         gh_owned.service = owned_service("g");
         gh_owned.account = OWNED_ACCOUNT.into();
         for mut s in [openai("k"), gh_owned] {
-            s.kind = KeychainKind::Protected;
-            assert!(validate(&[s.clone()], &[]).is_empty(), "{:?}", validate(&[s.clone()], &[]));
+            s.kind = ItemKind::Protected;
+            assert!(validate(&[s.clone()], &[], &[]).is_empty(), "{:?}", validate(&[s.clone()], &[], &[]));
             // pointing at someone else's item: not ours, so not protected.
             s.service = "gh:github.com".into();
             s.account = "alice".into();
-            let errs = validate(&[s], &[]);
+            let errs = validate(&[s], &[], &[]);
             assert!(errs.iter().any(|e| e.contains("protected Keychain")), "{errs:?}");
         }
-        assert_eq!(serde_json::to_string(&KeychainKind::Protected).unwrap(), "\"protected\"");
+        assert_eq!(serde_json::to_string(&ItemKind::Protected).unwrap(), "\"protected\"");
     }
 
     #[test]
@@ -820,12 +927,12 @@ ghe.acme.com:
         };
         let mut r = role("r");
         r.secrets = vec!["x".into(), "y".into()];
-        let errs = validate(&[s("x"), s("y")], &[r]);
+        let errs = validate(&[s("x"), s("y")], &[r], &[]);
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(errs[0].contains("api.github.com"));
         let mut dup = s("y");
         dup.name = "x".into();
-        assert!(validate(&[s("x"), dup], &[]).iter().any(|e| e.contains("two secrets are named x")));
+        assert!(validate(&[s("x"), dup], &[], &[]).iter().any(|e| e.contains("two secrets are named x")));
     }
 
     #[test]
@@ -834,10 +941,10 @@ ghe.acme.com:
             id: "x".into(), name: "x".into(), service: "gh:github.com".into(), account: "alice".into(),
             hosts: vec!["API.github.com".into()], ..Default::default()
         };
-        assert!(validate(std::slice::from_ref(&s), &[]).iter().any(|e| e.contains("API.github.com")));
+        assert!(validate(std::slice::from_ref(&s), &[], &[]).iter().any(|e| e.contains("API.github.com")));
         for bad in ["*.github.com", "https://x", "x:443", ""] {
             s.hosts = vec![bad.into()];
-            assert!(validate(std::slice::from_ref(&s), &[]).iter().any(|e| e.contains("not a host name")), "{bad}");
+            assert!(validate(std::slice::from_ref(&s), &[], &[]).iter().any(|e| e.contains("not a host name")), "{bad}");
         }
         s.hosts = vec!["api.github.com".into()];
         let rule = |m: &[&str], p: &str| Rule { methods: m.iter().map(|m| m.to_string()).collect(), pattern: p.into(), ..Default::default() };
@@ -846,7 +953,7 @@ ghe.acme.com:
         let with = |rules: Vec<Rule>, host: &str| {
             let mut r = r.clone();
             r.rule_sets = vec![RuleSet { secret: "x".into(), host: host.into(), rules, fallback: Effect::Deny }];
-            validate(std::slice::from_ref(&s), &[r])
+            validate(std::slice::from_ref(&s), &[r], &[])
         };
         assert!(with(vec![rule(&["GET"], "/**"), rule(&["QUERY"], "")], "api.github.com").is_empty());
         assert!(with(vec![rule(&[" "], "/x")], "api.github.com").iter().any(|e| e.contains("no method")));
@@ -857,8 +964,86 @@ ghe.acme.com:
     #[test]
     fn unknown_variants_parse_and_fail_validation() {
         let s: SecretDef = serde_json::from_str(r#"{"id":"x","name":"x","service":"s","account":"a","hosts":["h.io"],"recipe":"aws","kind":"vault"}"#).unwrap();
-        assert_eq!((s.recipe, s.kind), (Recipe::Unknown, KeychainKind::Unknown));
-        assert!(validate(&[s], &[]).iter().any(|e| e.contains("newer Termic")));
+        assert_eq!((s.recipe, s.kind), (Recipe::Unknown, ItemKind::Unknown));
+        assert!(validate(&[s], &[], &[]).iter().any(|e| e.contains("newer Termic")));
+    }
+
+    fn op_store(id: &str) -> StoreDef {
+        StoreDef { id: id.into(), name: format!("1Password · {id}"), provider: Provider::Onepassword, account: "ACCT1234".into() }
+    }
+
+    fn op_secret(id: &str, store: &str) -> SecretDef {
+        SecretDef {
+            id: id.into(), name: id.into(), kind: ItemKind::Onepassword, store: store.into(),
+            reference: "op://Dev/OpenAI/credential".into(), hosts: vec!["api.openai.com".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn keychain_secrets_serialize_without_the_store_fields() {
+        // a settings file from before stores: no `store` / `reference` keys,
+        // and re-saving it must not grow them.
+        let old = r#"{"id":"gh","name":"gh","kind":"generic","service":"gh:github.com","account":"alice","recipe":"github","hosts":["api.github.com"],"api":{"header":"","scheme":"","env":"","base_url_env":"","base_url":""}}"#;
+        let s: SecretDef = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&s).unwrap(), old);
+        let p = op_secret("k", "acme");
+        let back: SecretDef = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        assert_eq!(serde_json::to_string(&ItemKind::Onepassword).unwrap(), "\"onepassword\"");
+    }
+
+    #[test]
+    fn onepassword_secrets_validate() {
+        let stores = [op_store("acme")];
+        let ok = op_secret("k", "acme");
+        assert!(validate(std::slice::from_ref(&ok), &[], &stores).is_empty(), "{:?}", validate(&[ok.clone()], &[], &stores));
+        let mut four = ok.clone();
+        four.reference = "op://Dev/OpenAI/api/credential".into();
+        assert!(validate(&[four], &[], &stores).is_empty());
+
+        let bad = |f: fn(&mut SecretDef), needle: &str| {
+            let mut s = op_secret("k", "acme");
+            f(&mut s);
+            let errs = validate(&[s], &[], &[op_store("acme")]);
+            assert!(errs.iter().any(|e| e.contains(needle)), "{needle}: {errs:?}");
+        };
+        bad(|s| s.store = "gone".into(), "does not exist");
+        bad(|s| s.reference = "op://Dev/OpenAI".into(), "op://vault/item/field");
+        bad(|s| s.reference = "op://Dev//credential".into(), "op://vault/item/field");
+        bad(|s| s.reference = "op://Dev/OpenAI/credential?attribute=otp".into(), "op://vault/item/field");
+        bad(|s| s.reference = "https://Dev/OpenAI/credential".into(), "op://vault/item/field");
+        bad(|s| s.service = "gh:github.com".into(), "no Keychain service");
+        // a secret whose store was removed: the save is refused.
+        assert!(validate(&[op_secret("k", "acme")], &[], &[]).iter().any(|e| e.contains("does not exist")));
+        // a 1Password secret needs no Keychain fields
+        assert!(!validate(&[op_secret("k", "acme")], &[], &stores).iter().any(|e| e.contains("Keychain service and account")));
+        // and a Keychain secret carries no store fields
+        let kc = |f: fn(&mut SecretDef)| { let mut s = gh_secret("kc"); f(&mut s); validate(&[s], &[], &stores) };
+        assert!(kc(|_| {}).is_empty(), "control");
+        assert!(kc(|s| s.store = "acme".into()).iter().any(|e| e.contains("no store or reference")));
+        assert!(kc(|s| s.reference = "op://a/b/c".into()).iter().any(|e| e.contains("no store or reference")));
+    }
+
+    #[test]
+    fn stores_validate() {
+        let errs = |st: Vec<StoreDef>| validate(&[], &[], &st);
+        assert!(errs(vec![op_store("acme"), op_store("work")]).is_empty());
+        assert!(errs(vec![op_store("acme"), op_store("acme")]).iter().any(|e| e.contains("two stores")));
+        assert!(errs(vec![op_store(KEYCHAIN_STORE)]).iter().any(|e| e.contains("bad id")));
+        assert!(errs(vec![op_store("a/b")]).iter().any(|e| e.contains("bad id")));
+        let mut no_acct = op_store("acme");
+        no_acct.account.clear();
+        assert!(errs(vec![no_acct]).iter().any(|e| e.contains("needs an account")));
+    }
+
+    #[test]
+    fn unknown_provider_parses_inert() {
+        let st: StoreDef = serde_json::from_str(r#"{"id":"v","name":"Vault","provider":"hashicorp_vault","account":"x"}"#).unwrap();
+        assert_eq!(st.provider, Provider::Unknown);
+        assert!(validate(&[], &[], &[st.clone()]).iter().any(|e| e.contains("newer Termic")));
+        // a secret on it is refused too, not read through the wrong provider.
+        assert!(validate(&[op_secret("k", "v")], &[], &[st]).iter().any(|e| e.contains("not a 1Password store")));
     }
 
     #[test]
@@ -878,5 +1063,9 @@ ghe.acme.com:
         assert_eq!(token_prefix("sk-proj-0123456789abcdefghij-xyz"), Some("sk-proj-"));
         assert_eq!(token_prefix("sk-0123456789abcdefghijklmn"), Some("sk-"));
         assert_eq!(token_prefix("sk-short"), None);
+        assert_eq!(token_prefix("ops_eyJzaWduSW5BZGRyZXNzIjoi+/abc="), Some("ops_"));
+        assert_eq!(token_prefix("ops_short"), None);
+        // control: base64 punctuation only counts after ops_.
+        assert_eq!(token_prefix("ghp_0123456789abcdefghij+/="), None);
     }
 }

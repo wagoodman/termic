@@ -32,7 +32,19 @@ pub const BUILTIN: &[&str] = &[
     "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
     "AZURE_CLIENT_SECRET", "GOOGLE_APPLICATION_CREDENTIALS",
     "NPM_TOKEN", "HF_TOKEN", "DOCKER_PASSWORD",
+    // 1Password: a service account or Connect token reads every vault it
+    // was granted, with no app prompt in the way.
+    "OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN",
 ];
+
+/// Name prefixes kept out like `BUILTIN`. `op signin` exports a session
+/// token per account as `OP_SESSION_<shorthand>`.
+pub const BUILTIN_PREFIX: &[&str] = &["OP_SESSION_"];
+
+/// Whether `name` is built in, exactly or by prefix.
+pub fn builtin(name: &str) -> bool {
+    BUILTIN.contains(&name) || BUILTIN_PREFIX.iter().any(|p| name.starts_with(p) && name.len() > p.len())
+}
 
 /// The vars an agent reads for its OWN login. Never kept from that agent,
 /// or a user who signs in through the env would get a broken agent.
@@ -71,7 +83,7 @@ impl Guard {
             return false;
         }
         let rule = self.rules.iter().find(|r| r.name == name);
-        let listed = rule.is_some() || BUILTIN.contains(&name) || token_prefix(value).is_some();
+        let listed = rule.is_some() || builtin(name) || token_prefix(value).is_some();
         listed && (self.caged || rule.is_some_and(|r| r.all))
     }
 }
@@ -91,11 +103,14 @@ pub struct KeptOut {
     pub own_login_of: Vec<String>,
 }
 
-fn preset_for(prefix: &str) -> &'static str {
+/// None for a token no Add secret preset fits (a 1Password service account
+/// token is kept out, not brokered).
+fn preset_for(prefix: &str) -> Option<&'static str> {
     match prefix {
-        "sk-ant-" => "anthropic",
-        p if p.starts_with("sk-") => "openai",
-        _ => "github",
+        "sk-ant-" => Some("anthropic"),
+        p if p.starts_with("sk-") => Some("openai"),
+        "ops_" => None,
+        _ => Some("github"),
     }
 }
 
@@ -105,13 +120,13 @@ pub fn list(rules: &[Rule], agents: &[(String, &[&str])], env: impl IntoIterator
     let row = |name: &str, value: Option<&str>| -> Option<KeptOut> {
         let rule = rules.iter().find(|r| r.name == name);
         let prefix = value.and_then(token_prefix);
-        let reason = if BUILTIN.contains(&name) { "builtin" } else if prefix.is_some() { "detected" } else if rule.is_some() { "added" } else { return None };
+        let reason = if builtin(name) { "builtin" } else if prefix.is_some() { "detected" } else if rule.is_some() { "added" } else { return None };
         Some(KeptOut {
             name: name.to_string(),
             reason,
             set: value.is_some(),
             all: rule.is_some_and(|r| r.all),
-            preset: prefix.map(preset_for),
+            preset: prefix.and_then(preset_for),
             own_login_of: agents.iter().filter(|(_, own)| own.contains(&name)).map(|(id, _)| id.clone()).collect(),
         })
     };
@@ -155,6 +170,19 @@ mod tests {
         assert!(g.keeps_out("MY_PAT", TOK), "detected by value");
         assert!(!g.keeps_out("EDITOR", "vim"));
         assert!(!g.keeps_out("MY_PAT", "ghp_"), "a bare prefix is not a token");
+    }
+
+    #[test]
+    fn onepassword_vars_are_built_in() {
+        let g = Guard::new(&[], &[], &[], true);
+        assert!(g.keeps_out("OP_SERVICE_ACCOUNT_TOKEN", "x"), "exact");
+        assert!(g.keeps_out("OP_CONNECT_TOKEN", "x"), "exact");
+        assert!(g.keeps_out("OP_SESSION_acme", "x"), "prefix");
+        assert!(!g.keeps_out("OP_SESSION_", "x"), "the bare prefix is not a session var");
+        assert!(!g.keeps_out("OP_BIOMETRIC_UNLOCK_ENABLED", "true"), "not a credential");
+        assert!(!Guard::new(&[], &[], &[], false).keeps_out("OP_SESSION_acme", "x"), "caged only by default");
+        let got = list(&[], &[], vec![("OP_SESSION_acme".to_string(), "x".to_string())]);
+        assert_eq!(got[0].reason, "builtin");
     }
 
     #[test]

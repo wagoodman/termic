@@ -4408,20 +4408,20 @@ struct ShellRolePlan {
 fn plan_shell_secrets(
     args: &SpawnArgs,
     macos: bool,
-    lookup: impl FnOnce(&str) -> Option<(Task, Vec<secrets::Role>, Vec<secrets::SecretDef>)>,
+    lookup: impl FnOnce(&str) -> Option<(Task, Vec<secrets::Role>, Vec<secrets::SecretDef>, Vec<secrets::StoreDef>)>,
 ) -> Result<Option<ShellRolePlan>, String> {
     let Some(s) = &args.shell_secrets else { return Ok(None) };
     if args.task_id.is_some() {
         return Err("a Secrets role for an agent comes from its task, not from shell_secrets".into());
     }
     if !macos { return Err("Secrets roles in a terminal need macOS".into()); }
-    let (task, roles, secrets) = lookup(&s.task_id).ok_or("this terminal's task no longer exists")?;
+    let (task, roles, secrets, stores) = lookup(&s.task_id).ok_or("this terminal's task no longer exists")?;
     let role = roles.into_iter().find(|r| r.id == s.role)
         .ok_or("that Secrets role no longer exists. Pick another from the tab's menu.")?;
     Ok(Some(ShellRolePlan {
         key: broker::shell_key(&s.task_id, &s.tab_id),
         task,
-        setup: sandbox::BrokerSetup { role, secrets },
+        setup: sandbox::BrokerSetup { role, secrets, stores },
     }))
 }
 fn default_rows() -> u16 { 40 }
@@ -4505,7 +4505,7 @@ fn spawn_broker_setup(task: &Task) -> Option<sandbox::BrokerSetup> {
     if !sandbox::blocks_keychain(task, task.effective_sandbox_mode()) { return None; }
     let settings = load_settings_in(&task.profile);
     let role = secrets::resolve_role(task.role.as_deref(), true, &settings.roles)?.clone();
-    Some(sandbox::BrokerSetup { role, secrets: settings.secrets })
+    Some(sandbox::BrokerSetup { role, secrets: settings.secrets, stores: settings.stores })
 }
 
 /// What `seed_task_role` writes for `task`: its project's default role, else
@@ -5036,7 +5036,7 @@ fn pty_spawn(
     let shell_bundle = match plan_shell_secrets(&args, sandbox::available(), |tid| {
         let task = load_tasks_all().into_iter().find(|t| t.id == tid)?;
         let s = load_settings_in(&task.profile);
-        Some((task, s.roles, s.secrets))
+        Some((task, s.roles, s.secrets, s.stores))
     })? {
         Some(p) => Some(sandbox::provision_shell(&p.key, &p.task, &p.setup)
             .map_err(|e| format!("Couldn't start this terminal with the {} role: {e}", p.setup.role.name))?),
@@ -11216,21 +11216,30 @@ fn task_set_docker(
 // accounts are names from gh's non-secret hosts.yml, exposure reports a
 // token's prefix. Secrets and roles themselves save through settings_save.
 
-/// Read one secret's Keychain item and say whether it worked. Off the main
-/// thread: the first read can sit on macOS's "Termic wants to access" prompt.
+/// Read one secret's item, from whichever store holds it, and say whether
+/// it worked. Off the main thread: the first read can sit on macOS's
+/// "Termic wants to access" prompt, or 1Password's.
 #[tauri::command]
 async fn secret_probe(window: tauri::Window, id: String) -> Result<broker::SecretStatus, String> {
     let profile = window_profile(&window);
     tauri::async_runtime::spawn_blocking(move || {
-        let def = load_settings_in(&profile)
-            .secrets
-            .into_iter()
-            .find(|d| d.id == id)
-            .ok_or_else(|| "no such secret".to_string())?;
-        Ok(broker::probe(&def))
+        let settings = load_settings_in(&profile);
+        let def = settings.secrets.iter().find(|d| d.id == id).ok_or_else(|| "no such secret".to_string())?;
+        Ok(broker::probe(def, &settings.stores))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Test access on a secret the Add dialog has not saved yet, read through
+/// the saved stores. Status only, like `secret_probe`. A Keychain draft needs
+/// a service and account, so this reaches nothing a saved secret could not.
+#[tauri::command]
+async fn secret_probe_draft(window: tauri::Window, secret: secrets::SecretDef) -> Result<broker::SecretStatus, String> {
+    let profile = window_profile(&window);
+    tauri::async_runtime::spawn_blocking(move || broker::probe(&secret, &load_settings_in(&profile).stores))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Save a pasted value (an API key or token) as the Termic-owned Keychain
@@ -11240,7 +11249,7 @@ async fn secret_probe(window: tauri::Window, id: String) -> Result<broker::Secre
 /// Write-only: nothing reads it back but the broker on its way upstream.
 /// Async: a Keychain write can sit on a prompt.
 #[tauri::command]
-async fn secret_store(id: String, name: String, value: String) -> Result<secrets::KeychainKind, String> {
+async fn secret_store(id: String, name: String, value: String) -> Result<secrets::ItemKind, String> {
     tauri::async_runtime::spawn_blocking(move || broker::store_owned(&id, &name, &value))
         .await
         .map_err(|e| e.to_string())?
@@ -11257,6 +11266,50 @@ async fn secret_forget(window: tauri::Window, id: String) -> Result<(), String> 
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Health of every store, the Keychain included, as `{ id: status }`. Each
+/// provider is asked without prompting; off the main thread since that
+/// still runs `op`.
+#[tauri::command]
+async fn stores_status(window: tauri::Window) -> Result<std::collections::BTreeMap<String, broker::StoreStatus>, String> {
+    let profile = window_profile(&window);
+    tauri::async_runtime::spawn_blocking(move || broker::stores_status(&load_settings_in(&profile).stores).into_iter().collect())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Raise store `id`'s approval prompt (1Password: the app's Touch ID
+/// sheet) and return its status after. The Keychain is a no-op `ready`.
+#[tauri::command]
+async fn store_unlock(window: tauri::Window, id: String) -> Result<broker::StoreStatus, String> {
+    let profile = window_profile(&window);
+    tauri::async_runtime::spawn_blocking(move || broker::store_unlock(&id, &load_settings_in(&profile).stores))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The accounts the 1Password app offers its CLI, for Add store. Names and
+/// URLs only. Rejects with the `StoreStatus` that explains why
+/// (`not_installed` when there is no `op`).
+#[tauri::command]
+async fn onepassword_accounts() -> Result<Vec<broker::OnepasswordAccount>, broker::StoreStatus> {
+    tauri::async_runtime::spawn_blocking(broker::onepassword_accounts).await
+        .map_err(|e| broker::StoreStatus::Error(e.to_string()))?
+}
+
+/// e2e only: drive the fake `op` into `ready`, `locked` or `not_installed`.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+fn e2e_onepassword_set(state: String) -> Result<(), String> {
+    broker::onepassword_fake_set(&state)
+}
+
+/// e2e only: how many `op read` calls the fake has served.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+fn e2e_onepassword_reads() -> usize {
+    broker::onepassword_fake_reads()
 }
 
 /// Whether this build can write to the data protection keychain. Cached;
@@ -25569,6 +25622,9 @@ pub struct Settings {
     /// bundle them. See secrets.rs and docs/sandbox.md "Credential broker".
     pub secrets: Vec<secrets::SecretDef>,
     pub roles: Vec<secrets::Role>,
+    /// Configured secret stores (a 1Password account), beside the built-in
+    /// Keychain. Local to this machine, like secrets. See broker/store.rs.
+    pub stores: Vec<secrets::StoreDef>,
     /// Env var names the user added to, or rescoped on, the kept-out list.
     /// See env_guard.rs.
     pub env_guard: Vec<env_guard::Rule>,
@@ -27702,8 +27758,8 @@ fn settings_save(app: AppHandle, window: tauri::Window, s: Settings) -> Result<(
     let disk = load_settings_in(&profile);
     // only when they changed: one invalid secret on disk (a hand edit, or a
     // check a newer build added) must not block every unrelated toggle.
-    if s.secrets != disk.secrets || s.roles != disk.roles {
-        let errs = secrets::validate(&s.secrets, &s.roles);
+    if s.secrets != disk.secrets || s.roles != disk.roles || s.stores != disk.stores {
+        let errs = secrets::validate(&s.secrets, &s.roles, &s.stores);
         if !errs.is_empty() {
             return Err(errs.join("; "));
         }
@@ -30289,7 +30345,9 @@ pub fn run() {
             profiles_list, profiles_disable, profile_create, profile_close, profile_seeded_tasks_path, profile_update, profile_open, profile_delete_preview, profile_delete,
             projects_list, project_add, project_add_multi, project_set_members, project_update, project_remove, project_reorder, project_set_group,
             tasks_list, task_create, task_create_multi, task_update_members, task_open_repo, task_importable_worktrees, task_import_worktree, task_archive, task_set_cli, task_set_custom_command, task_set_resume_override, task_set_sandbox, task_set_docker, task_set_yolo, task_set_pinned,
-            task_set_role, secret_probe, secret_store, secret_forget, secrets_protected_available, secrets_gh_accounts, secrets_exposed, secrets_test_request, env_guard_list, env_guard_save, agent_set_pass_env,
+            task_set_role, secret_probe, secret_store, secret_forget, secrets_protected_available, secrets_gh_accounts,
+            secret_probe_draft, stores_status, store_unlock, onepassword_accounts,
+            #[cfg(feature = "e2e")] e2e_onepassword_set, #[cfg(feature = "e2e")] e2e_onepassword_reads, secrets_exposed, secrets_test_request, env_guard_list, env_guard_save, agent_set_pass_env,
             broker_counts, broker_events, broker_all_events, broker_set_paused, broker_allow, broker_unallow,
             sandbox_available, sandbox_deny_counts, sandbox_recent_denied_hosts, sandbox_recent_denied_paths, sandbox_access_counts, sandbox_recent_access_hosts, sandbox_recent_access_paths, sandbox_set_monitor_filters, task_sandbox_add_allowed_host, task_sandbox_add_allowed_path, sandbox_remove_allowed, agent_sandbox_add_allowed_path, agent_sandbox_add_allowed_host, task_recent_denials,
             repo_config_load, repo_config_load_at, repo_config_save, repo_config_scaffold, repo_config_add_allowed_host, repo_config_add_allowed_path,
@@ -40769,14 +40827,14 @@ filename f.rs
             serde_json::from_value(v).unwrap()
         };
         let role = secrets::Role { id: "dep".into(), name: "Deploy".into(), ..Default::default() };
-        let found = |_: &str| Some((Task { id: "t1".into(), ..Default::default() }, vec![role.clone()], vec![]));
+        let found = |_: &str| Some((Task { id: "t1".into(), ..Default::default() }, vec![role.clone()], vec![], vec![]));
         let plan = plan_shell_secrets(&args(serde_json::json!({})), true, found).unwrap().unwrap();
         assert_eq!(plan.key, broker::shell_key("t1", "tab-1"));
         assert_eq!(plan.setup.role.name, "Deploy");
         // with task_id (an agent spawn), off macOS, a gone role or task: errors.
         assert!(plan_shell_secrets(&args(serde_json::json!({ "task_id": "t1" })), true, found).is_err());
         assert!(plan_shell_secrets(&args(serde_json::json!({})), false, found).is_err());
-        assert!(plan_shell_secrets(&args(serde_json::json!({})), true, |_| Some((Task::default(), vec![], vec![]))).is_err());
+        assert!(plan_shell_secrets(&args(serde_json::json!({})), true, |_| Some((Task::default(), vec![], vec![], vec![]))).is_err());
         assert!(plan_shell_secrets(&args(serde_json::json!({})), true, |_| None).is_err());
     }
 

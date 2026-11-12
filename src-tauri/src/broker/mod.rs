@@ -15,11 +15,12 @@
 //!   - `HTTPS_PROXY` carrying a second set of proxy credentials, MITM'd like
 //!     git, for curl / Python / Node that read the CA env vars.
 //!
-//! The real value is read from the Keychain (`keychain.rs`) only on the way
-//! to a bound host, and only into the one header each recipe allows. It is
-//! never logged, stored in an event, or returned by a command.
+//! The real value is read from its store (`store.rs`: the Keychain or a
+//! 1Password account) only on the way to a bound host, and only into the
+//! one header each recipe allows. It is never logged, stored in an event,
+//! or returned by a command.
 
-use crate::secrets::{ApiKeyCfg, Recipe, Role, SecretDef, TaskAllow};
+use crate::secrets::{ApiKeyCfg, Recipe, Role, SecretDef, StoreDef, TaskAllow};
 use anyhow::{bail, Result};
 use regex::Regex;
 use serde::Serialize;
@@ -35,13 +36,17 @@ mod baseurl;
 mod http;
 mod keychain;
 mod mitm;
+mod onepassword;
 mod recipe;
 mod rules;
 #[cfg(unix)]
 mod socket;
+mod store;
 
 use http::HttpError;
-use keychain::Secret;
+use store::Secret;
+pub use store::StoreStatus;
+pub(crate) use onepassword::Account as OnepasswordAccount;
 use mitm::Connector;
 pub(crate) use recipe::Delivery;
 pub(crate) use rules::{test_request, TestResult};
@@ -108,6 +113,8 @@ pub struct StartArgs<'a> {
     pub role: &'a Role,
     /// All secrets in settings; the broker picks the role's.
     pub secrets: &'a [SecretDef],
+    /// All stores in settings, for the non-Keychain secrets' accounts.
+    pub stores: &'a [StoreDef],
     pub task_allows: &'a [TaskAllow],
     /// The task's network allow-list regexes (Enforce). Non-bound hosts on
     /// the gh socket are only forwarded when they match. Empty + `allow_all`
@@ -212,6 +219,9 @@ fn placeholder() -> String { format!("termic_ph_{}", random_hex()) }
 /// One secret this spawn may use, and the placeholder that stands for it.
 struct Binding {
     secret: SecretDef,
+    /// The store it reads through, from the spawn's settings snapshot. None
+    /// for the Keychain.
+    store: Option<StoreDef>,
     placeholder: String,
 }
 
@@ -234,7 +244,7 @@ pub(crate) struct Deps {
 
 type PeerCheck = Arc<dyn Fn(&str, u32) -> bool + Send + Sync>;
 type TcpPeer = Arc<dyn Fn(&str, std::net::SocketAddr, std::net::SocketAddr) -> Option<u32> + Send + Sync>;
-type SecretReader = Arc<dyn Fn(&SecretDef) -> Result<Arc<Secret>, SecretStatus> + Send + Sync>;
+type SecretReader = Arc<dyn Fn(&SecretDef, Option<&StoreDef>) -> Result<Arc<Secret>, SecretStatus> + Send + Sync>;
 type LiveRules = Arc<dyn Fn(&str, &str) -> Option<(Role, Vec<TaskAllow>)> + Send + Sync>;
 
 impl Deps {
@@ -246,7 +256,7 @@ impl Deps {
             tcp_peer: Some(Arc::new(crate::sandbox::tcp_peer_in_task)),
             #[cfg(not(target_os = "macos"))]
             tcp_peer: None,
-            read_secret: Arc::new(keychain::read),
+            read_secret: Arc::new(store::read),
             profile: Some(profile.clone()),
             live: Arc::new(move |task, role| live_rules(&profile, task, role)),
         }
@@ -669,17 +679,13 @@ pub(crate) fn serve<S: Read + Write>(sp: &Spawn, r: &mut BufReader<S>, via: Via)
     let value = spot.filter(|h| head.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(h)).count() == 1)
         .and_then(|h| head.one(h));
     let auth = match inject.and_then(|i| auth_form(value, &b.placeholder, i, &b.secret.api)) {
-        Some(form) => match (sp.deps.read_secret)(&b.secret) {
+        Some(form) => match (sp.deps.read_secret)(&b.secret, b.store.as_ref()) {
             Ok(real) => Some((spot.unwrap_or("authorization"), render_auth(&form, &real))),
             Err(st) => {
-                let what = match &st {
-                    SecretStatus::Locked => "the Keychain is locked".to_string(),
-                    SecretStatus::Missing => "the Keychain item is missing".to_string(),
-                    SecretStatus::Denied => "Keychain access was denied".to_string(),
-                    SecretStatus::Error(e) => e.clone(),
-                    SecretStatus::Readable => "unknown".to_string(),
-                };
-                crate::dlog(&format!("[broker/{}] secret {} unreadable: {what}", sp.task_id, b.secret.name));
+                let what = unreadable_reason(&b.secret, b.store.as_ref(), &st);
+                // never the provider's own text, here or in the log: the
+                // debug log is readable from inside the cage.
+                crate::dlog(&format!("[broker/{}] secret {} unreadable: {}", sp.task_id, b.secret.name, st.code()));
                 return refuse(r, 503, "Service Unavailable", "keychain-unreadable",
                     format!("Termic could not read secret \"{}\": {what}.\n", b.secret.name));
             }
@@ -690,6 +696,27 @@ pub(crate) fn serve<S: Read + Write>(sp: &Spawn, r: &mut BufReader<S>, via: Via)
     let used = auth.is_some();
     forward(sp, r, &head, &host, port, auth.as_ref().map(|(h, v)| (*h, v.as_str())), buffered);
     if used { record_used(&sp.task_id, &sp.role.id, sid, &host, &verb); }
+}
+
+/// Why a secret could not be read, for the agent: one fixed phrase per status,
+/// naming the store. Never the provider's own error text, which can carry an
+/// account email or vault and item names the agent has no business seeing.
+/// The 503's reason code stays `keychain-unreadable` whatever the store
+/// (something may match on it).
+fn unreadable_reason(secret: &SecretDef, store: Option<&StoreDef>, st: &SecretStatus) -> String {
+    match (store, st) {
+        // a store secret whose store is gone (a hand-edited settings file).
+        (None, _) if !secret.kind.is_keychain() => "its store no longer exists".into(),
+        (None, SecretStatus::Locked) => "the Keychain is locked".into(),
+        (None, SecretStatus::Missing) => "the Keychain item is missing".into(),
+        (None, SecretStatus::Denied) => "Keychain access was denied".into(),
+        (Some(s), SecretStatus::Locked) => format!("store \"{}\" is locked", s.name),
+        (Some(s), SecretStatus::Missing) => format!("store \"{}\" has no such item", s.name),
+        (Some(s), SecretStatus::Denied) => format!("access to store \"{}\" was not approved", s.name),
+        (Some(s), SecretStatus::Error(_)) => format!("store \"{}\" could not be read", s.name),
+        (None, SecretStatus::Error(_)) => "the Keychain could not be read".into(),
+        (_, SecretStatus::Readable) => "unknown".into(),
+    }
 }
 
 fn has_rules(role: &Role, allows: &[TaskAllow], secret: &str, host: &str) -> bool {
@@ -850,7 +877,7 @@ pub(crate) fn start_with(args: StartArgs<'_>, deps: Deps) -> Result<BrokerHandle
 
 fn start_inner(args: StartArgs<'_>, deps: Deps) -> Result<BrokerHandle> {
     let bindings: Vec<Binding> = role_bindings(args.role, args.secrets)
-        .map(|s| Binding { secret: s.clone(), placeholder: placeholder() })
+        .map(|s| Binding { secret: s.clone(), store: store::resolve(s, args.stores).cloned(), placeholder: placeholder() })
         .collect();
     if bindings.is_empty() { bail!("role {} has no usable secrets", args.role.name); }
     #[cfg(unix)]
@@ -953,9 +980,10 @@ fn start_inner(args: StartArgs<'_>, deps: Deps) -> Result<BrokerHandle> {
     })
 }
 
-// ─── Keychain probe ──────────────────────────────────────────────────
+// ─── secret probe ────────────────────────────────────────────────────
 
-/// Status of a secret's Keychain item. Never carries the value.
+/// Status of a secret's item, in whichever store holds it. Never carries
+/// the value.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "status", content = "detail")]
 pub enum SecretStatus {
@@ -966,18 +994,65 @@ pub enum SecretStatus {
     Error(String),
 }
 
+impl SecretStatus {
+    /// The status without its detail, for a log line: an `Error`'s text can
+    /// be a provider's own, naming accounts or items, and the debug log is
+    /// readable from inside the cage.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            SecretStatus::Readable => "readable",
+            SecretStatus::Locked => "locked",
+            SecretStatus::Missing => "missing",
+            SecretStatus::Denied => "denied",
+            SecretStatus::Error(_) => "error",
+        }
+    }
+}
+
 /// Read the item once and report whether it worked. The first read of an
-/// item may show macOS's "Termic wants to access" prompt.
-pub fn probe(s: &SecretDef) -> SecretStatus {
-    match keychain::read_fresh(s) {
+/// item may show macOS's "Termic wants to access" prompt, or 1Password's.
+pub fn probe(s: &SecretDef, stores: &[StoreDef]) -> SecretStatus {
+    match store::read_fresh(s, store::resolve(s, stores)) {
         Ok(_) => SecretStatus::Readable,
         Err(st) => st,
     }
 }
 
+/// Health of every store, `keychain` included. Each provider is asked
+/// without prompting, one store after another: a hung app costs each of
+/// its stores `QUICK_TIMEOUT`, so the UI shows Checking that long.
+pub fn stores_status(stores: &[StoreDef]) -> Vec<(String, StoreStatus)> {
+    std::iter::once(crate::secrets::KEYCHAIN_STORE.to_string())
+        .chain(stores.iter().map(|s| s.id.clone()))
+        .map(|id| { let st = store::status(&id, stores); (id, st) })
+        .collect()
+}
+
+/// Raise store `id`'s approval prompt and report how it went.
+pub fn store_unlock(id: &str, stores: &[StoreDef]) -> StoreStatus { store::unlock(id, stores) }
+
+/// The accounts the 1Password app offers the CLI, for Add store.
+pub fn onepassword_accounts() -> Result<Vec<OnepasswordAccount>, StoreStatus> { onepassword::accounts() }
+
+#[cfg(feature = "e2e")]
+pub fn onepassword_fake_set(state: &str) -> Result<(), String> {
+    store::forget_stores();
+    onepassword::fake::set(state)
+}
+
+/// e2e only: how many reads the fake op has served.
+#[cfg(feature = "e2e")]
+pub fn onepassword_fake_reads() -> usize { onepassword::fake::READS.load(std::sync::atomic::Ordering::SeqCst) }
+
+/// Warm the cache for a spawn's non-Keychain secrets (`store::prefetch`).
+pub fn prefetch(task_id: &str, role: &Role, secrets: &[SecretDef], stores: &[StoreDef]) {
+    let mine = role_bindings(role, secrets).cloned().collect();
+    store::prefetch(task_id, mine, stores.to_vec());
+}
+
 /// Save a pasted value as the Termic-owned item for secret `id`, returning
 /// the store it landed in. Write-only: no command reads it back.
-pub fn store_owned(id: &str, name: &str, value: &str) -> Result<crate::secrets::KeychainKind, String> {
+pub fn store_owned(id: &str, name: &str, value: &str) -> Result<crate::secrets::ItemKind, String> {
     if !crate::secrets::id_ok(id) { return Err("bad secret id".into()); }
     keychain::store(id, name, value)
 }
@@ -1203,15 +1278,19 @@ fn live_add(task_id: &str, spawn: &Arc<Spawn>, up: bool) {
 /// with: one added, swapped, or edited in a way the spawn baked in (hosts,
 /// Keychain item, delivery). Rules are read live, so they never count. A
 /// role that is gone is not stale: it already revokes everything live.
-fn bindings_changed(sp: &Spawn, roles: &[Role], secrets: &[SecretDef]) -> bool {
+fn bindings_changed(sp: &Spawn, roles: &[Role], secrets: &[SecretDef], stores: &[StoreDef]) -> bool {
     let Some(role) = roles.iter().find(|r| r.id == sp.role.id) else { return false };
-    // the display name is not baked into anything.
-    let key = |defs: Vec<&SecretDef>| {
-        let mut v: Vec<SecretDef> = defs.into_iter().map(|s| SecretDef { name: String::new(), ..s.clone() }).collect();
-        v.sort_by(|a, b| a.id.cmp(&b.id));
+    // the display name is not baked into anything; the store's account is
+    // (re-pointing a store reads another account's items).
+    let key = |defs: Vec<(&SecretDef, Option<&StoreDef>)>| {
+        let mut v: Vec<(SecretDef, Option<String>)> = defs.into_iter()
+            .map(|(s, st)| (SecretDef { name: String::new(), ..s.clone() }, st.map(|st| st.account.clone())))
+            .collect();
+        v.sort_by(|a, b| a.0.id.cmp(&b.0.id));
         v
     };
-    key(role_bindings(role, secrets).collect()) != key(sp.bindings.iter().map(|b| &b.secret).collect())
+    key(role_bindings(role, secrets).map(|s| (s, store::resolve(s, stores))).collect())
+        != key(sp.bindings.iter().map(|b| (&b.secret, b.store.as_ref())).collect())
 }
 
 fn stale(spawns: &[Arc<Spawn>]) -> bool {
@@ -1220,7 +1299,7 @@ fn stale(spawns: &[Arc<Spawn>]) -> bool {
     // every spawn of a task shares its profile.
     let Some(p) = spawns.iter().find_map(|sp| sp.deps.profile.as_ref()) else { return false };
     let s = crate::load_settings_in(p);
-    spawns.iter().any(|sp| bindings_changed(sp, &s.roles, &s.secrets))
+    spawns.iter().any(|sp| bindings_changed(sp, &s.roles, &s.secrets, &s.stores))
 }
 
 /// A shell's key is also paused while its task is: "pause this task" means
@@ -1327,7 +1406,7 @@ pub(crate) fn test_handle(task_id: &str, proxy_port: Option<u16>) -> BrokerHandl
         connector: Arc::new(|_, _| Err(std::io::Error::other("offline"))),
         peer_ok: Arc::new(|_, _| true),
         tcp_peer: None,
-        read_secret: Arc::new(|_| Err(SecretStatus::Missing)),
+        read_secret: Arc::new(|_, _| Err(SecretStatus::Missing)),
         live: Arc::new(|_, _| None),
         profile: None,
     };
@@ -1335,7 +1414,7 @@ pub(crate) fn test_handle(task_id: &str, proxy_port: Option<u16>) -> BrokerHandl
         hosts: crate::secrets::Recipe::Github.default_hosts(), ..Default::default() };
     let role = Role { id: "r".into(), name: "r".into(), secrets: vec!["gh".into()], ..Default::default() };
     start_with(StartArgs {
-        task_id, role: &role, secrets: &[s], task_allows: &[], host_patterns: vec![], allow_all_hosts: false,
+        task_id, role: &role, secrets: &[s], stores: &[], task_allows: &[], host_patterns: vec![], allow_all_hosts: false,
         proxy_port, dir: new_spawn_dir().unwrap(),
     }, deps).unwrap()
 }

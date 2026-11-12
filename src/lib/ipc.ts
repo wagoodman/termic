@@ -1724,6 +1724,20 @@ export const syncRestoreFolder = (folder: string, prefs: SyncPrefsSnapshot) =>
 // secret's value.
 export const secretProbe = (id: string) =>
   invoke<import("./types").SecretStatus>("secret_probe", { id });
+/** Test access on a secret not saved yet (the Add dialog), read through the
+ *  SAVED stores. Status only. */
+export const secretProbeDraft = (secret: import("./types").SecretDef) =>
+  invoke<import("./types").SecretStatus>("secret_probe_draft", { secret });
+/** Every store's health, `keychain` included, without raising a prompt. */
+export const storesStatus = () =>
+  invoke<Record<string, import("./types").StoreStatus>>("stores_status");
+/** Raise a store's approval prompt (1Password: Touch ID), then its status. */
+export const storeUnlock = (id: string) =>
+  invoke<import("./types").StoreStatus>("store_unlock", { id });
+/** Accounts the 1Password app offers its CLI. Rejects with a StoreStatus:
+ *  `not_installed` when there is no `op`, else `error` with why. */
+export const onepasswordAccounts = () =>
+  invoke<import("./types").OnepasswordAccount[]>("onepassword_accounts");
 /** Save a pasted value as the Termic-owned Keychain item for `id`, labelled
  *  with the secret's `name`. Write-only. Resolves to the kind it wrote:
  *  "protected" on a signed build, "generic" (login keychain) where the

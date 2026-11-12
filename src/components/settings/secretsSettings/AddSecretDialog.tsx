@@ -1,13 +1,15 @@
-// The Add secret dialog: kind, where a GitHub token comes from or an API
-// key's fields, name, hosts, and a "What happens" panel showing which broker
-// deliveries the secret turns on.
+// The Add secret dialog: kind, where the value comes from (gh's login, a
+// pasted value Termic keeps in the Keychain, or an item in a store: a
+// Keychain item or a 1Password reference), an API key's fields, name, hosts,
+// and a "What happens" panel showing which broker deliveries it turns on.
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Lock } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { secretForgetUnsaved, secretStore, secretsGhAccounts } from "@/lib/ipc";
-import type { ApiKeyCfg, SecretDef } from "@/lib/types";
+import { secretForgetUnsaved, secretProbeDraft, secretStore, secretsGhAccounts } from "@/lib/ipc";
+import type { ApiKeyCfg, SecretDef, SecretStatus, StoreDef } from "@/lib/types";
+import { useSecrets } from "@/store/secrets";
 import { Button } from "@/components/ui/Button";
 import { AppDialog } from "@/components/ui/Dialog";
 import { Input } from "@/components/ui/Input";
@@ -17,15 +19,18 @@ import {
 } from "./model";
 import type { DeliveryRoute, SecretPreset } from "./model";
 import { Eyebrow, HostChips, InfoTip } from "./parts";
+import { KEYCHAIN_STORE, PROVIDERS, allStores, type UiStore } from "@/lib/stores";
+import { StoreList } from "./storeParts";
+import { AddStoreDialog } from "./AddStoreDialog";
 
 const CREATE_TOKEN_URL = "https://github.com/settings/personal-access-tokens/new";
 
-/** Where a GitHub secret's value comes from: a login gh keeps, a token
- *  pasted into Termic, or a Keychain item that already exists. */
-type GhSource = "gh" | "paste" | "item";
+/** Where the value comes from: a login gh keeps (GitHub only), a value
+ *  pasted into Termic, or an item that already exists in a store. */
+type Source = "gh" | "paste" | "store";
 
 /** The fields a problem can sit next to. */
-type Field = "name" | "hosts" | "value" | "item" | "gh" | "env" | "header" | "scheme" | "baseUrlEnv" | "baseUrl";
+type Field = "name" | "hosts" | "value" | "item" | "reference" | "gh" | "env" | "header" | "scheme" | "baseUrlEnv" | "baseUrl";
 const API_FIELDS: Field[] = ["env", "header", "scheme", "baseUrlEnv", "baseUrl"];
 
 const labelCls = "flex items-center gap-1.5 text-[13px] font-medium";
@@ -44,18 +49,36 @@ function SavedTo({ protectedOk }: { protectedOk: boolean | null }) {
   );
 }
 
-export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, onClose, onAdd }: {
-  existing: SecretDef[]; fromVar?: string; fromPreset?: SecretPreset; protectedOk: boolean | null;
+export function AddSecretDialog({ existing, stores, fromVar, fromPreset, protectedOk, onClose, onAdd, onSaveStores }: {
+  existing: SecretDef[]; stores: StoreDef[]; fromVar?: string; fromPreset?: SecretPreset; protectedOk: boolean | null;
   onClose: () => void; onAdd: (s: SecretDef) => Promise<boolean>;
+  /** Save the store list from "Add a store…". Its dialog opens over this
+   *  one, so the draft survives, and the new store is picked once saved. */
+  onSaveStores: (next: StoreDef[]) => Promise<boolean>;
 }) {
   const { t } = useTranslation("secrets");
   // opened from a detected API key: start on its preset, not GitHub's
   const initKey = fromPreset && fromPreset !== "github" ? API_KEY_PRESETS[fromPreset] : null;
   const [preset, setPreset] = useState<SecretPreset>(fromPreset ?? "github");
+  // read by the gh accounts load, whose closure is the mount's
+  const presetRef = useRef(preset);
+  presetRef.current = preset;
   const [accounts, setAccounts] = useState<{ host: string; user: string; active: boolean }[] | null>(null);
   // null until gh's accounts load (or the user picks), so the body does not
   // flash one source and then swap to the other.
-  const [source, setSource] = useState<GhSource | null>(null);
+  const [source, setSource] = useState<Source | null>(fromPreset && fromPreset !== "github" ? "paste" : null);
+  const [storeId, setStoreId] = useState(KEYCHAIN_STORE);
+  const [addingStore, setAddingStore] = useState(false);
+  const [reference, setReference] = useState("");
+  const [testing, setTesting] = useState<SecretStatus | { status: "checking" } | null>(null);
+  const storeStatus = useSecrets(st => st.storeStatus);
+  // a store a newer Termic saved cannot hold a secret here: leave it out.
+  const storeList = allStores(stores).filter(s => s.kind !== "unknown");
+  const store: UiStore = storeList.find(x => x.id === storeId) ?? storeList[0];
+  const fromStore = source === "store";
+  const inKeychainItem = fromStore && store.kind === "keychain";
+  // the picker never offers an unknown store, so the row is always there.
+  const storeItemKind = PROVIDERS[store.kind]?.itemKind ?? "unknown";
   const sourceTouched = useRef(false);
   const [ghHost, setGhHost] = useState("github.com");
   const [ghUser, setGhUser] = useState("");
@@ -76,8 +99,8 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
   const [storeError, setStoreError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const isKey = preset !== "github";
-  const paste = !isKey && source === "paste";
-  const owned = isKey || paste;
+  const paste = source === "paste";
+  const owned = paste;
 
   useEffect(() => {
     // v1 brokers github.com only (GHE needs its own recipe rows), so other
@@ -90,17 +113,17 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
         // not pickAccount: this closure's `source` is the mount's null, and
         // naming here would overwrite "gh-token" if Paste was picked meanwhile
         if (pick) { setGhHost(pick.host); setGhUser(pick.user); }
-        if (!sourceTouched.current) pickSource(pick ? "gh" : "paste", pick?.user);
+        if (!sourceTouched.current && presetRef.current === "github") pickSource(pick ? "gh" : "paste", pick?.user);
       })
       .catch(() => {
         setAccounts([]);
-        if (!sourceTouched.current) pickSource("paste");
+        if (!sourceTouched.current && presetRef.current === "github") pickSource("paste");
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const touch = (f: Field) => setTouched(s => s.has(f) ? s : new Set(s).add(f));
-  const defaultName = (src: GhSource | null, user: string) => src === "paste" ? "gh-token" : src === "gh" && user ? `gh-${user}` : "";
+  const defaultName = (src: Source | null, user: string) => src === "paste" ? "gh-token" : src === "gh" && user ? `gh-${user}` : "";
 
   function pickAccount(host: string, user: string) {
     setGhHost(host);
@@ -110,12 +133,13 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
 
   /** `user` is passed by the accounts load, whose `ghUser` state has not
    *  committed yet. */
-  function pickSource(src: GhSource, user = ghUser) {
+  function pickSource(src: Source, user = ghUser) {
     setSource(src);
     setTried(false);
     setTouched(new Set());
     setStoreError(null);
-    if (!nameTouched) setName(defaultName(src, user));
+    setTesting(null);
+    if (!nameTouched && preset === "github") setName(defaultName(src, user));
   }
 
   function pickPreset(p: SecretPreset) {
@@ -128,6 +152,8 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
       if (!nameTouched) setName(defaultName(source, ghUser));
       return;
     }
+    // gh's login is GitHub's alone
+    if (source === "gh" || source === null) setSource("paste");
     const d = API_KEY_PRESETS[p];
     setApi(d.api);
     setHosts(d.hosts);
@@ -136,17 +162,20 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
 
   const draft = owned
     ? { name: name.trim(), service: ownedService(id), account: OWNED_ACCOUNT, hosts }
-    : source === "item"
+    : inKeychainItem
       ? { name: name.trim(), service: itemService.trim(), account: itemAccount.trim(), hosts }
-      : { name: name.trim(), service: `gh:${ghHost}`, account: ghUser, hosts };
+      : fromStore
+        ? { name: name.trim(), service: "", account: "", hosts, kind: storeItemKind, store: store.id, reference: reference.trim() }
+        : { name: name.trim(), service: `gh:${ghHost}`, account: ghUser, hosts };
   const sp = secretProblems(draft, existing);
   const ap = isKey ? apiKeyProblems(value, hosts, api) : {};
   const problems: Partial<Record<Field, string>> = {
     ...ap,
     name: sp.name,
     hosts: sp.hosts,
-    value: isKey ? ap.value : paste && !value.trim() ? "token" : undefined,
-    item: source === "item" ? sp.keychain : undefined,
+    value: !paste ? undefined : isKey ? ap.value : !value.trim() ? "token" : undefined,
+    item: inKeychainItem ? sp.keychain : undefined,
+    reference: fromStore && !inKeychainItem ? sp.reference : undefined,
     // no gh account to pin: the no-accounts line already says so
     gh: source === "gh" ? sp.keychain : undefined,
   };
@@ -167,11 +196,36 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
     touch(f);
   };
 
+  /** The secret this form would save, minus the id. */
+  const def = (sid: string): SecretDef => {
+    const recipe = isKey ? "api_key" as const : "github" as const;
+    const extra = isKey ? { api } : {};
+    return fromStore && !inKeychainItem
+      ? { id: sid, recipe, ...extra, ...draft, kind: storeItemKind }
+      : { id: sid, kind: "generic", recipe, ...extra, ...draft };
+  };
+
+  // what a test result is about: one asked for a reference or store since
+  // edited is dropped, and only one test runs at a time (a read can wait
+  // on Touch ID).
+  const [testBusy, setTestBusy] = useState(false);
+  const testKey = useRef("");
+  testKey.current = `${storeId}\n${reference}\n${itemService}\n${itemAccount}`;
+  async function test() {
+    if (testBusy) return;
+    const asked = testKey.current;
+    setTestBusy(true);
+    setTesting({ status: "checking" });
+    const r = await secretProbeDraft(def(id)).catch(e => ({ status: "error", detail: String(e) }) as SecretStatus);
+    setTestBusy(false);
+    if (testKey.current === asked) setTesting(r);
+  }
+
   async function submit() {
     setTried(true);
-    if (blocked || busy || (!isKey && !source)) return;
+    if (blocked || busy || !source) return;
     if (!owned) {
-      void onAdd({ id: crypto.randomUUID(), kind: "generic", recipe: "github", ...draft });
+      void onAdd(def(crypto.randomUUID()));
       return;
     }
     setBusy(true);
@@ -197,7 +251,7 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
   }
 
   const field = "h-9 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)] pl-3 pr-8 text-[13px] text-[var(--color-fg)] outline-none focus:border-[var(--color-accent)]";
-  const sourceBtn = (src: GhSource, label: string, sub: string) => (
+  const sourceBtn = (src: Source, label: string, sub: string) => (
     <button
       type="button"
       data-testid={`add-secret-source-${src}`}
@@ -222,6 +276,20 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
     />
   );
   const apiShown = API_FIELDS.some(f => shown(f));
+  // Test access for an item in a store, the Keychain included: reads the
+  // draft without saving it.
+  const testRow = (
+    <span className="flex items-center gap-2">
+      <Button size="sm" data-testid="add-secret-test" disabled={!!(inKeychainItem ? problems.item : problems.reference) || testBusy} onClick={() => void test()}>
+        {testBusy ? t("manage.secrets.row.testing") : t("manage.secrets.row.test")}
+      </Button>
+      {testing && testing.status !== "checking" && (
+        <span data-testid="add-secret-test-result" data-status={testing.status} className={cn("text-[12px]", testing.status === "readable" ? "text-[var(--color-ok)]" : "text-[var(--color-err)]")}>
+          {testing.status === "error" ? testing.detail : t(`manage.add.testResult.${testing.status}`, { store: store.name })}
+        </span>
+      )}
+    </span>
+  );
 
   return (
     <AppDialog open onOpenChange={v => { if (!v) onClose(); }} title={t("manage.add.title")} className="max-w-3xl">
@@ -243,14 +311,23 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
               </select>
             </label>
 
-            {!isKey && (
+            <div className="flex flex-col gap-1">
+              <span className={labelCls}>{t("manage.add.source")}</span>
+              <div className={cn("grid gap-2", isKey ? "grid-cols-2" : "grid-cols-3")} data-testid="add-secret-source">
+                {!isKey && sourceBtn("gh", t("manage.add.sourceGh"), t("manage.add.sourceGhSub"))}
+                {sourceBtn("paste", isKey ? t("manage.add.sourcePasteKey") : t("manage.add.sourcePaste"), isKey ? t("manage.add.sourcePasteKeySub") : t("manage.add.sourcePasteSub"))}
+                {sourceBtn("store", t("manage.add.sourceStore"), t("manage.add.sourceStoreSub"))}
+              </div>
+            </div>
+
+            {fromStore && (
               <div className="flex flex-col gap-1">
-                <span className={labelCls}>{t("manage.add.source")}</span>
-                <div className="grid grid-cols-3 gap-2" data-testid="add-secret-source">
-                  {sourceBtn("gh", t("manage.add.sourceGh"), t("manage.add.sourceGhSub"))}
-                  {sourceBtn("paste", t("manage.add.sourcePaste"), t("manage.add.sourcePasteSub"))}
-                  {sourceBtn("item", t("manage.add.sourceItem"), t("manage.add.sourceItemSub"))}
-                </div>
+                <span className={labelCls}>{t("manage.add.store")}</span>
+                <StoreList
+                  stores={storeList} status={storeStatus} value={store.id} testid="add-secret-store"
+                  onPick={sid => { setStoreId(sid); setTesting(null); }}
+                  onAdd={() => setAddingStore(true)}
+                />
               </div>
             )}
 
@@ -296,24 +373,40 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
               </div>
             )}
 
-            {!isKey && source === "item" && (
+            {inKeychainItem && (
               <div className="flex flex-col gap-1">
                 <div className="grid grid-cols-2 gap-3">
                   <label className="flex flex-col gap-1">
                     <span className={labelCls}>{t("manage.add.service")}</span>
-                    <Input data-testid="add-secret-service" value={itemService} placeholder="acme-ci-token" aria-invalid={!!shown("item")} onChange={e => { setItemService(e.target.value); touch("item"); }} className="font-mono" />
+                    <Input data-testid="add-secret-service" value={itemService} placeholder="acme-ci-token" aria-invalid={!!shown("item")} onChange={e => { setItemService(e.target.value); touch("item"); setTesting(null); }} className="font-mono" />
                   </label>
                   <label className="flex flex-col gap-1">
                     <span className={labelCls}>{t("manage.add.accountField")}</span>
-                    <Input data-testid="add-secret-keychain-account" value={itemAccount} placeholder="ci-bot" aria-invalid={!!shown("item")} onChange={e => { setItemAccount(e.target.value); touch("item"); }} className="font-mono" />
+                    <Input data-testid="add-secret-keychain-account" value={itemAccount} placeholder="ci-bot" aria-invalid={!!shown("item")} onChange={e => { setItemAccount(e.target.value); touch("item"); setTesting(null); }} className="font-mono" />
                   </label>
                 </div>
                 {fieldError("item")}
                 <span className={hintCls}>{t("manage.add.itemHint")}</span>
+                {testRow}
               </div>
             )}
 
-            {isKey && (
+            {fromStore && !inKeychainItem && (
+              <div className="flex flex-col gap-1">
+                <label className="flex flex-col gap-1">
+                  <span className={labelCls}>{t("manage.add.reference")}<InfoTip text={t("manage.add.referenceTip")} /></span>
+                  <Input
+                    data-testid="add-secret-reference" value={reference} placeholder="op://Private/OpenAI/credential" spellCheck={false}
+                    aria-invalid={!!shown("reference")} className="font-mono"
+                    onChange={e => { setReference(e.target.value); touch("reference"); setTesting(null); }}
+                  />
+                </label>
+                {fieldError("reference")}
+                {testRow}
+              </div>
+            )}
+
+            {isKey && paste && (
               <label className="flex flex-col gap-1">
                 <span className={labelCls}>{t("manage.add.value")}</span>
                 {valueInput}
@@ -390,6 +483,7 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
           <WhatHappens
             isKey={isKey} hosts={hosts} api={api}
             actsAs={!isKey && source === "gh" && ghUser ? ghUser : null}
+            attended={fromStore && PROVIDERS[store.kind]?.caps.unattended === false ? store.name : null}
           />
         </div>
 
@@ -403,6 +497,22 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
           <Button variant="primary" data-testid="add-secret-submit" disabled={busy} onClick={() => void submit()}>{t("manage.add.submit")}</Button>
         </div>
       </div>
+      {addingStore && (
+        <AddStoreDialog
+          existing={stores}
+          onClose={() => setAddingStore(false)}
+          onAdd={async s => {
+            const ok = await onSaveStores([...stores, s]);
+            if (ok) { setStoreId(s.id); setTesting(null); }
+            return ok;
+          }}
+          onRemove={async sid => {
+            const ok = await onSaveStores(stores.filter(x => x.id !== sid));
+            if (ok) setStoreId(KEYCHAIN_STORE);
+            return ok;
+          }}
+        />
+      )}
     </AppDialog>
   );
 }
@@ -410,7 +520,11 @@ export function AddSecretDialog({ existing, fromVar, fromPreset, protectedOk, on
 /** What the agent sees and where Termic puts the real value: one row per
  *  broker delivery of the recipe, on or off from the draft's hosts and
  *  fields (`deliveries`, which mirrors recipe.rs). */
-function WhatHappens({ isKey, hosts, api, actsAs }: { isKey: boolean; hosts: string[]; api: ApiKeyCfg; actsAs: string | null }) {
+function WhatHappens({ isKey, hosts, api, actsAs, attended }: {
+  isKey: boolean; hosts: string[]; api: ApiKeyCfg; actsAs: string | null;
+  /** The picked store's name when it cannot be read with nobody at the Mac. */
+  attended: string | null;
+}) {
   const { t } = useTranslation("secrets");
   const routes = deliveries({ recipe: isKey ? "api_key" : "github", hosts, api });
   const bu = baseUrlHost(api.base_url);
@@ -451,6 +565,12 @@ function WhatHappens({ isKey, hosts, api, actsAs }: { isKey: boolean; hosts: str
       {!isKey && (
         <div data-testid="add-secret-acts-as" className="text-[var(--color-fg-dim)]">
           {actsAs ? t("manage.add.how.actsAs", { account: actsAs }) : t("manage.add.how.actsAsOwner")}
+        </div>
+      )}
+      {attended && (
+        <div data-testid="add-secret-attended" className="flex gap-1.5 text-[var(--color-fg-dim)]">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          {t("manage.add.how.attended", { store: attended })}
         </div>
       )}
       {takeover && (

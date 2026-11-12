@@ -3,6 +3,7 @@
 
 import type { Agent, ApiKeyCfg, Project, Role, RoleColour, Rule, RuleEffect, RuleSet, SecretDef, Task } from "@/lib/types";
 import { resolveRole } from "@/lib/types";
+import { isKeychainKind, opRefOk } from "@/lib/stores";
 
 export const ROLE_COLOURS: RoleColour[] = ["blue", "purple", "teal", "amber", "pink"];
 
@@ -46,7 +47,10 @@ export const ENV_GUARD_BUILTIN = [
   "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
   "AZURE_CLIENT_SECRET", "GOOGLE_APPLICATION_CREDENTIALS",
   "NPM_TOKEN", "HF_TOKEN", "DOCKER_PASSWORD",
+  "OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN",
 ];
+/** Name prefixes kept out the same way (env_guard.rs `BUILTIN_PREFIX`). */
+export const ENV_GUARD_BUILTIN_PREFIX = ["OP_SESSION_"];
 
 /** Keychain service + account of an item Termic writes itself (secrets.rs
  *  `owned_service`, `OWNED_ACCOUNT`). */
@@ -60,8 +64,10 @@ export const isOwned = (s: Pick<SecretDef, "id" | "service" | "account">) =>
 export type StoredIn =
   | { by: "termic"; store: "protected" | "login"; what: "token" | "key" }
   | { by: "gh"; account: string }
-  | { by: "item"; service: string; account: string };
-export function storedIn(s: Pick<SecretDef, "id" | "service" | "account" | "kind" | "recipe">): StoredIn {
+  | { by: "item"; service: string; account: string }
+  | { by: "store"; store: string; reference: string };
+export function storedIn(s: Pick<SecretDef, "id" | "service" | "account" | "kind" | "recipe" | "store" | "reference">): StoredIn {
+  if (!isKeychainKind(s.kind) && s.kind !== "unknown") return { by: "store", store: s.store ?? "", reference: s.reference ?? "" };
   if (isOwned(s)) return { by: "termic", store: s.kind === "protected" ? "protected" : "login", what: s.recipe === "github" ? "token" : "key" };
   if (s.service.startsWith("gh:")) return { by: "gh", account: s.account };
   return { by: "item", service: s.service, account: s.account };
@@ -353,20 +359,25 @@ export function defaultsFor(roleId: string, projects: Project[], agents: Agent[]
   };
 }
 
-/** Validation for the Add secret form, every problem keyed by its field. */
-export function secretProblems(s: Pick<SecretDef, "name" | "service" | "account" | "hosts">, existing: SecretDef[]): {
-  name?: "name" | "nameTaken"; keychain?: "keychain"; hosts?: "hosts";
+type Draft = Pick<SecretDef, "name" | "service" | "account" | "hosts"> & Partial<Pick<SecretDef, "kind" | "reference">>;
+
+/** Validation for the Add secret form, every problem keyed by its field.
+ *  A draft without a `kind` is a Keychain one. */
+export function secretProblems(s: Draft, existing: SecretDef[]): {
+  name?: "name" | "nameTaken"; keychain?: "keychain"; reference?: "reference"; hosts?: "hosts";
 } {
   const out: ReturnType<typeof secretProblems> = {};
   if (!s.name.trim()) out.name = "name";
   else if (existing.some(e => e.name === s.name.trim())) out.name = "nameTaken";
-  if (!s.service.trim() || !s.account.trim()) out.keychain = "keychain";
+  if (!s.kind || isKeychainKind(s.kind)) {
+    if (!s.service.trim() || !s.account.trim()) out.keychain = "keychain";
+  } else if (!opRefOk(s.reference ?? "")) out.reference = "reference";
   if (s.hosts.length === 0) out.hosts = "hosts";
   return out;
 }
 
 /** The first of `secretProblems`, or null. */
-export function secretProblem(s: Pick<SecretDef, "name" | "service" | "account" | "hosts">, existing: SecretDef[]): "name" | "nameTaken" | "keychain" | "hosts" | null {
+export function secretProblem(s: Draft, existing: SecretDef[]): "name" | "nameTaken" | "keychain" | "reference" | "hosts" | null {
   const p = secretProblems(s, existing);
-  return p.name ?? p.keychain ?? p.hosts ?? null;
+  return p.name ?? p.keychain ?? p.reference ?? p.hosts ?? null;
 }

@@ -5,11 +5,12 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Copy, Trash2 } from "lucide-react";
-import type { Role, SecretDef } from "@/lib/types";
+import type { Role, SecretDef, StoreDef } from "@/lib/types";
 import { Button } from "@/components/ui/Button";
 import { cn } from "@/lib/utils";
 import { ROLE_COLOURS, loginTakeovers, putRuleSet, roleColourVar, ruleBlocksFor, ruleSetFor } from "./model";
 import { CommitInput, InfoTip, TabStrip } from "./parts";
+import { attendedStores } from "@/lib/stores";
 import { RequestTester, blockKey, type TesterHit } from "./RequestTester";
 import { RoleJsonPanel } from "./RoleJsonPanel";
 import type { RoleDraft } from "./roleJson";
@@ -18,8 +19,8 @@ import { SimpleView } from "./SimpleView";
 
 type EditorTab = "simple" | "rules" | "json";
 
-export function RoleEditor({ role, secrets, runningTasks, defaultFor, onSave, onDuplicate, onDelete, onJsonAdd, onJsonReplace }: {
-  role: Role; secrets: SecretDef[]; runningTasks: string[];
+export function RoleEditor({ role, secrets, stores, runningTasks, defaultFor, onSave, onDuplicate, onDelete, onJsonAdd, onJsonReplace }: {
+  role: Role; secrets: SecretDef[]; stores: StoreDef[]; runningTasks: string[];
   /** "agent claude, project acme/widget", or "" when nothing defaults to it. */
   defaultFor: string;
   onSave: (r: Role) => void; onDuplicate: () => void; onDelete: () => void;
@@ -84,6 +85,14 @@ export function RoleEditor({ role, secrets, runningTasks, defaultFor, onSave, on
         </div>
       ))}
 
+      {/* a store needs someone at the Mac to approve it: warn, but let a schedule run anyway */}
+      {attendedStores(role, secrets, stores).map(name => (
+        <div key={name} data-testid="role-attended-store" className="flex gap-2.5 rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-3 py-2.5 text-[12.5px] text-[var(--color-fg-dim)]">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>{t("manage.editor.attendedStore", { store: name })}</span>
+        </div>
+      ))}
+
       <TabStrip attr="data-role-tab" value={tab} onChange={setTab} tabs={[
         { id: "simple", label: t("manage.simple.tabSimple") },
         { id: "rules", label: t("manage.simple.tabRules") },
@@ -130,3 +139,4 @@ export function RoleEditor({ role, secrets, runningTasks, defaultFor, onSave, on
     </div>
   );
 }
+

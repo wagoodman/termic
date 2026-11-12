@@ -167,7 +167,7 @@ export function RolesTab({ model, initialRole }: { model: SecretsModel; initialR
       {panel === "new" && <NewRolePanel secrets={secrets} roles={roles} onCreate={r => void create(r)} onJson={() => setPanel("json")} onClose={() => setPanel(null)} />}
       {panel === "json" && <RoleJsonPanel example={sel ?? undefined} secrets={secrets} onAdd={d => void addFromJson(d)} onClose={() => setPanel(null)} />}
       {panel ? null : sel
-        ? <RoleEditor key={sel.id} role={sel} secrets={secrets} runningTasks={byRole.get(sel.id)?.map(x => x.name) ?? []} defaultFor={defaultList(sel.id)}
+        ? <RoleEditor key={sel.id} role={sel} secrets={secrets} stores={model.stores} runningTasks={byRole.get(sel.id)?.map(x => x.name) ?? []} defaultFor={defaultList(sel.id)}
             onSave={saveRole} onDuplicate={() => void duplicate(sel)} onDelete={() => void remove(sel)}
             onJsonAdd={d => void addFromJson(d)} onJsonReplace={d => replaceFromJson(sel.id, d)} />
         : roles.length > 0 && <div className="text-[12.5px] text-[var(--color-fg-faint)]">{t("manage.roles.selectHint")}</div>}

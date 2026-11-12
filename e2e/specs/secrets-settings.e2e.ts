@@ -63,16 +63,17 @@ async function fixtureProjectId(): Promise<string> {
   return id;
 }
 
-/** The Add dialog's "Keychain item" source, naming gh's own generic item, so
+/** The Add dialog's "From a store" source on the Keychain (picked by
+ *  default), naming gh's own generic item, so
  *  the secret reads as a gh login without depending on the accounts gh has
  *  on the machine running the suite (the default source follows those). */
 async function ghLoginSource() {
-  await clickPresent('[data-testid="add-secret-source-item"]');
+  await clickPresent('[data-testid="add-secret-source-store"]');
   await waitVisible('[data-testid="add-secret-service"]');
   await setInputValue('[data-testid="add-secret-service"]', "gh:github.com");
 }
 
-const secretsTab = (id: "secrets" | "roles" | "activity") => clickPresent(`[data-secrets-tab="${id}"]`);
+const secretsTab = (id: "secrets" | "stores" | "roles" | "activity") => clickPresent(`[data-secrets-tab="${id}"]`);
 const editorTab = (id: "simple" | "rules" | "json") => clickPresent(`[data-role-tab="${id}"]`);
 
 /** Click the one button labelled `label` in the open confirm dialog. */
@@ -128,9 +129,10 @@ describe("settings: secrets and roles", () => {
   it("opens on an empty Secrets tab", async () => {
     await browser.execute(() => window.__termic!.useApp.getState().openSettings("secrets"));
     await waitForText("No secrets yet.");
-    // Env vars sits between Roles and Activity, and its list is not on this tab.
+    // Stores follows Secrets; Env vars sits between Roles and Activity, and
+    // its list is not on this tab.
     expect(await browser.execute(() =>
-      [...document.querySelectorAll("[data-secrets-tab]")].map(e => e.getAttribute("data-secrets-tab")))).toEqual(["secrets", "roles", "env", "activity"]);
+      [...document.querySelectorAll("[data-secrets-tab]")].map(e => e.getAttribute("data-secrets-tab")))).toEqual(["secrets", "stores", "roles", "env", "activity"]);
     expect(await browser.execute(() => !!document.querySelector('[data-testid="secrets-kept-out"]'))).toBe(false);
     await snap("secrets-m1-empty.png");
   });

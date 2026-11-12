@@ -129,7 +129,8 @@ pub(crate) const SETTINGS_LOCAL: &[&str] = &[
     // role synced without its secrets would fail `secrets::validate` on
     // arrival and block every settings save there. Both stay local in v1;
     // syncing them is a later call, and would belong in the SAFETY lists.
-    "secrets", "roles",
+    // Stores name an account signed in on THIS Mac's 1Password app.
+    "secrets", "roles", "stores",
     // Names THIS machine's environment, which another Mac does not share.
     "env_guard",
 ];
@@ -581,14 +582,10 @@ fn repo_remotes(path: &Path) -> Vec<(String, String)> {
 
 /// A network git op (clone, fetch, push), bounded the way `guarded_fetch` is:
 /// no credential prompt, batch-mode SSH with a short connect timeout, and a
-/// wall-clock deadline that kills the child's process group.
-///
-/// Unlike `guarded_fetch` it does not sleep-poll `try_wait` (docs/
-/// performance.md, bear trap 9): a waiter thread blocks on `wait()` and the
-/// caller blocks on a channel with a timeout, the pattern automation.rs and
-/// agent_usage.rs already use.
+/// wall-clock deadline that kills the child's process group
+/// (`proc_ctl::run_bounded`, which never sleep-polls).
 pub(crate) fn git_bounded(args: &[&str], cwd: &Path, timeout: Duration) -> Result<String, String> {
-    use std::io::Read;
+    use crate::proc_ctl::{run_bounded, BoundedErr};
     let desc = format!("git {}", args.first().copied().unwrap_or(""));
     let mut cmd = crate::git_command();
     // Defence in depth under `check_repo_url`: whatever the user's global
@@ -603,46 +600,17 @@ pub(crate) fn git_bounded(args: &[&str], cwd: &Path, timeout: Duration) -> Resul
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=10");
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    crate::proc_ctl::new_group(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| format!("{desc}: {e}"))?;
-    let pid = child.id() as i32;
-    // Drain both pipes on their own threads: a chatty remote would otherwise
-    // fill a pipe, block the child, and turn a real error into a timeout.
-    let read = |mut r: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = r.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    };
-    let out_h = child.stdout.take().map(|s| read(Box::new(s)));
-    let err_h = child.stderr.take().map(|s| read(Box::new(s)));
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait());
-    });
-    let join = |h: Option<std::thread::JoinHandle<String>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(status)) => {
-            let out = join(out_h);
-            let err = join(err_h);
-            if status.success() {
-                Ok(out)
-            } else {
-                let e = err.trim();
-                Err(if e.is_empty() { format!("{desc} failed ({status})") } else { format!("{desc} failed: {e}") })
-            }
+    // ponytail: 16 MiB per stream; these ops print progress, not data.
+    let lossy = |b: Vec<u8>| String::from_utf8_lossy(&b).trim().to_string();
+    match run_bounded(cmd, timeout, 16 << 20) {
+        Ok(b) if b.status.success() => Ok(String::from_utf8_lossy(&b.stdout).into_owned()),
+        Ok(b) => {
+            let e = lossy(b.stderr);
+            Err(if e.is_empty() { format!("{desc} failed ({})", b.status) } else { format!("{desc} failed: {e}") })
         }
-        Ok(Err(e)) => Err(format!("{desc}: {e}")),
-        Err(_) => {
-            crate::proc_ctl::signal_group(pid, crate::proc_ctl::Sig::Kill);
-            let _ = rx.recv();
-            let err = join(err_h);
-            let _ = join(out_h);
-            let e = err.trim();
+        Err(BoundedErr::Io(e)) => Err(format!("{desc}: {e}")),
+        Err(BoundedErr::Timeout(err)) => {
+            let e = lossy(err);
             Err(if e.is_empty() { format!("{desc} timed out") } else { format!("{desc} timed out: {e}") })
         }
     }
@@ -3704,6 +3672,7 @@ mod tests {
             customizations_enabled: Some(true),
             roles: Vec::new(),
             secrets: Vec::new(),
+            stores: vec![crate::secrets::StoreDef { id: "acme".into(), name: "1Password · acme".into(), provider: crate::secrets::Provider::Onepassword, account: "AACCT".into() }],
             env_guard: vec![crate::env_guard::Rule { name: "STRIPE_SECRET_KEY".into(), all: true }],
             repos_dir: "/Users/u/src".into(),
             welcomed: true,

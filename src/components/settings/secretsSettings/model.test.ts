@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import en from "@/locales/en";
 import type { Role, Rule, SecretDef } from "@/lib/types";
 import type { ApiKeyProblem } from "./model";
-import { API_KEY_PRESETS, ENV_GUARD_BUILTIN, apiKeyProblems, deliveredAs, deliveries, duplicateRole, loginTakeovers, baseUrlHost, hostConflicts, isOwned, normaliseVerb, ownedService, putRuleSet, roleDefaultEffect, ruleBlocksFor, ruleSetFor, secretProblem, secretProblems, specificityOrder, splitRequest, storedIn, toggleSecret, toggleVerb, verbGroups } from "./model";
+import { API_KEY_PRESETS, ENV_GUARD_BUILTIN, ENV_GUARD_BUILTIN_PREFIX, apiKeyProblems, deliveredAs, deliveries, duplicateRole, loginTakeovers, baseUrlHost, hostConflicts, isOwned, normaliseVerb, ownedService, putRuleSet, roleDefaultEffect, ruleBlocksFor, ruleSetFor, secretProblem, secretProblems, specificityOrder, splitRequest, storedIn, toggleSecret, toggleVerb, verbGroups } from "./model";
 
 const secret = (id: string, hosts = ["api.github.com", "github.com", "uploads.github.com"]): SecretDef => ({
   id, name: id, kind: "generic", service: "gh:github.com", account: "alice", recipe: "github", hosts,
@@ -169,6 +169,12 @@ describe("secrets model", () => {
     const src = readFileSync("src-tauri/src/env_guard.rs", "utf8");
     const block = /pub const BUILTIN: &\[&str\] = &\[([\s\S]*?)\];/.exec(src)?.[1] ?? "";
     expect([...block.matchAll(/"([A-Z0-9_]+)"/g)].map(m => m[1])).toEqual(ENV_GUARD_BUILTIN);
+  });
+
+  it("lists the same kept-out prefixes as env_guard.rs", () => {
+    const src = readFileSync("src-tauri/src/env_guard.rs", "utf8");
+    const block = /pub const BUILTIN_PREFIX: &\[&str\] = &\[([\s\S]*?)\];/.exec(src)?.[1] ?? "";
+    expect([...block.matchAll(/"([A-Z0-9_]+)"/g)].map(m => m[1])).toEqual(ENV_GUARD_BUILTIN_PREFIX);
   });
 });
 

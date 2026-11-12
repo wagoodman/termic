@@ -1,38 +1,48 @@
 // Secrets tab: health cards, the secrets table, the expanded row,
-// and the Replace dialog.
+// and the Replace / Change reference dialogs.
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Lock, Pencil, Plus } from "lucide-react";
 import { secretProbe, secretStore, secretsExposed, secretsProtectedAvailable } from "@/lib/ipc";
-import type { SecretDef, SecretExposure, SecretStatus } from "@/lib/types";
+import type { SecretDef, SecretExposure, SecretStatus, StoreDef, StoreStatus } from "@/lib/types";
+import { useSecrets } from "@/store/secrets";
 import { useApp } from "@/store/app";
 import { useUI } from "@/store/ui";
 import { Button } from "@/components/ui/Button";
 import { AppDialog } from "@/components/ui/Dialog";
 import { Input } from "@/components/ui/Input";
 import { cn } from "@/lib/utils";
-import { deliveredAs, secretProblem, storedIn, tasksByRole } from "./model";
+import { deliveredAs, secretProblem, storedIn, tasksByRole, toggleSecret } from "./model";
 import type { Delivery, SecretPreset } from "./model";
 import { Eyebrow, HostChips, InfoTip, RoleDot } from "./parts";
+import { allStores, isKeychainKind, needsYou, opRefOk, shortRef, storeOf, type UiStore } from "@/lib/stores";
+import { StoreBadge, StoreStatusChip } from "./storeParts";
 import { AddSecretDialog } from "./AddSecretDialog";
 import type { SecretsModel } from "./SecretsSection";
 
-type Probe = SecretStatus | { status: "checking" };
+type Probe = SecretStatus | { status: "checking" } | { status: "untested" };
 
 /** A probe that could not run (command missing, IPC error) is "error", not
  *  a missing row: the table must still say SOMETHING about every secret. */
 const probe = (id: string): Promise<SecretStatus> =>
   secretProbe(id).catch(e => ({ status: "error", detail: String(e) }) as SecretStatus);
 
-export function SecretsTab({ model, initialAdd, onShowActivity }: {
+export function SecretsTab({ model, initialAdd, onShowActivity, onManageStores }: {
   model: SecretsModel;
   /** Open the Add dialog on mount (the Env vars tab's "Add as a secret"). */
   initialAdd?: { fromVar?: string; preset?: SecretPreset } | null;
   onShowActivity: (secretId: string) => void;
+  onManageStores: () => void;
 }) {
   const { t } = useTranslation("secrets");
-  const { secrets, roles } = model;
+  const { secrets: allSecrets, roles, stores } = model;
+  const storeStatus = useSecrets(s => s.storeStatus);
+  const storeList = allStores(stores);
+  // "" = every store. Only offered once there is more than one.
+  const [storeFilter, setStoreFilter] = useState("");
+  const secrets = storeFilter ? allSecrets.filter(s => storeOf(s, stores)?.id === storeFilter) : allSecrets;
+  const [changingRef, setChangingRef] = useState<SecretDef | null>(null);
   const [probes, setProbes] = useState<Record<string, Probe>>({});
   const [exposed, setExposed] = useState<SecretExposure[]>([]);
   const [open, setOpen] = useState<string | null>(null);
@@ -43,6 +53,24 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
   const [protectedOk, setProtectedOk] = useState<boolean | null>(null);
   useEffect(() => { secretsProtectedAvailable().then(setProtectedOk).catch(() => setProtectedOk(null)); }, []);
 
+  // a store row nobody has tested shows its store's health instead of a
+  // read: opening Settings, or saving the row, must not raise the app's
+  // Touch ID prompt. Only Test access reads it.
+  const probeOf = (s: SecretDef): Probe | undefined => {
+    if (probes[s.id] || isKeychainKind(s.kind)) return probes[s.id];
+    // nothing will ever answer these: say why rather than "Checking" forever.
+    if (s.kind === "unknown") return { status: "error", detail: t("manage.secrets.newerTermic") };
+    if (!storeOf(s, stores)) return { status: "error", detail: t("manage.secrets.stored.storeGone", { store: s.store ?? "" }) };
+    const st = storeStatus[s.store ?? ""];
+    if (!st) return { status: "checking" };
+    if (st.status === "ready") return { status: "untested" };
+    if (st.status === "error") return { status: "error", detail: st.detail };
+    if (st.status === "not_installed") return { status: "error", detail: t("manage.stores.status.not_installed") };
+    if (st.status === "signed_out") return { status: "error", detail: t("manage.stores.testNot.signed_out") };
+    return { status: "locked" };
+  };
+  const shownProbes = Object.fromEntries(allSecrets.map(s => [s.id, probeOf(s)]).filter(([, p]) => p)) as Record<string, Probe>;
+
   const runProbe = useCallback((id: string) => {
     setProbes(p => ({ ...p, [id]: { status: "checking" } }));
     void probe(id).then(s => setProbes(p => ({ ...p, [id]: s })));
@@ -52,11 +80,12 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
   // on the id list so editing a host does not re-read the Keychain. A secret
   // still being saved is skipped (onAdd probes it once the save lands): the
   // list updates optimistically, and probing it then raced settings_save.
+  // Store secrets are skipped too (probeOf): only Test access reads them.
   const savingIds = useRef(new Set<string>());
-  const idsKey = secrets.map(s => s.id).join("\n");
+  const idsKey = allSecrets.map(s => s.id).join("\n");
   useEffect(() => {
-    for (const id of idsKey ? idsKey.split("\n") : []) {
-      if (!probes[id] && !savingIds.current.has(id)) runProbe(id);
+    for (const s of allSecrets) {
+      if (isKeychainKind(s.kind) && !probes[s.id] && !savingIds.current.has(s.id)) runProbe(s.id);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idsKey, runProbe]);
@@ -73,9 +102,9 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
   function rename(s: SecretDef, draft: string): "name" | "nameTaken" | null {
     const name = draft.trim();
     if (name === s.name) return null;
-    const p = secretProblem({ ...s, name }, secrets.filter(x => x.id !== s.id));
+    const p = secretProblem({ ...s, name }, allSecrets.filter(x => x.id !== s.id));
     if (p === "name" || p === "nameTaken") return p;
-    void model.save({ secrets: secrets.map(x => x.id === s.id ? { ...x, name } : x) });
+    void model.save({ secrets: allSecrets.map(x => x.id === s.id ? { ...x, name } : x) });
     return null;
   }
 
@@ -85,7 +114,9 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
     // another tool owns stays.
     const where = storedIn(s);
     const token = where.by === "termic" && where.what === "token";
-    const lead = where.by !== "termic"
+    const lead = where.by === "store"
+      ? t("manage.secrets.remove.keepStore", { store: storeOf(s, stores)?.name ?? where.store })
+      : where.by !== "termic"
       ? t("manage.secrets.remove.keep")
       : where.store === "protected"
         ? token ? t("manage.secrets.remove.deleteProtectedToken") : t("manage.secrets.remove.deleteProtectedKey")
@@ -105,10 +136,8 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
     });
     if (!ok) return;
     await model.save({
-      secrets: secrets.filter(x => x.id !== s.id),
-      roles: roles.map(r => r.secrets.includes(s.id)
-        ? { ...r, secrets: r.secrets.filter(x => x !== s.id), rule_sets: r.rule_sets.filter(rs => rs.secret !== s.id) }
-        : r),
+      secrets: allSecrets.filter(x => x.id !== s.id),
+      roles: roles.map(r => toggleSecret(r, s.id, false)),
     });
     setOpen(null);
   }
@@ -129,7 +158,7 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
       )}
 
       <div className="flex flex-col gap-3">
-        <HealthCard secrets={secrets} probes={probes} />
+        <HealthCard secrets={allSecrets} probes={shownProbes} stores={storeList.filter(x => x.kind !== "keychain")} storeStatus={storeStatus} onManageStores={onManageStores} />
         {exposed.length > 0 && (
           <ExposedCard exposed={exposed} onAdd={v => setAdding({ fromVar: v })} />
         )}
@@ -137,9 +166,19 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
 
       <div className="flex items-center justify-between">
         <Eyebrow className="flex items-center gap-1.5">
-          {t("manage.secrets.heading", { count: secrets.length })}
+          {t("manage.secrets.heading", { count: allSecrets.length })}
           <InfoTip text={t("manage.secrets.headingTip")} />
         </Eyebrow>
+        {storeList.length >= 2 && (
+          <select
+            data-testid="secrets-store-filter" value={storeFilter} onChange={e => setStoreFilter(e.target.value)}
+            aria-label={t("manage.secrets.storeFilter")}
+            className="ml-auto mr-2 h-8 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)] px-2 text-[12.5px] text-[var(--color-fg)] outline-none focus:border-[var(--color-accent)]"
+          >
+            <option value="">{t("manage.secrets.storeFilterAll")}</option>
+            {storeList.map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
+          </select>
+        )}
         <Button variant="primary" data-testid="secrets-add" onClick={() => setAdding({})}>
           <Plus className="h-4 w-4" /> {t("manage.secrets.add")}
         </Button>
@@ -147,7 +186,7 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
 
       {secrets.length === 0 ? (
         <div className="rounded-lg border border-dashed border-[var(--color-border)] px-4 py-6 text-[13px] text-[var(--color-fg-dim)]">
-          {t("manage.secrets.empty")}
+          {storeFilter ? t("manage.secrets.emptyFilter") : t("manage.secrets.empty")}
         </div>
       ) : (
         <div className="overflow-hidden rounded-lg border border-[var(--color-border)]">
@@ -196,7 +235,7 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
                           </span>
                         )}
                       </td>
-                      <td className="px-3 py-3" data-col="stored"><StoredInCell secret={s} /></td>
+                      <td className="px-3 py-3" data-col="stored"><StoredInCell secret={s} stores={stores} /></td>
                       <td className="px-3 py-3" data-col="delivered">
                         <div className="flex flex-wrap gap-1">{deliveredAs(s).map(d => <DeliveryChip key={d.via} d={d} />)}</div>
                       </td>
@@ -216,15 +255,17 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
                             );
                           })}
                       </td>
-                      <td className="px-3 py-3"><StatusCell probe={probes[s.id]} /></td>
+                      <td className="px-3 py-3"><StatusCell probe={shownProbes[s.id]} /></td>
                     </tr>
                     {isOpen && (
                       <tr className="border-t border-[var(--color-border-soft)] bg-[var(--color-bg-1)]">
                         <td colSpan={6} className="px-4 py-4">
                           <ExpandedRow
                             secret={s}
+                            store={storeOf(s, stores)}
                             testing={probes[s.id]?.status === "checking"}
-                            onHosts={hosts => void model.save({ secrets: secrets.map(x => x.id === s.id ? { ...x, hosts } : x) })}
+                            onHosts={hosts => void model.save({ secrets: allSecrets.map(x => x.id === s.id ? { ...x, hosts } : x) })}
+                            onChangeRef={() => setChangingRef(s)}
                             onTest={() => runProbe(s.id)}
                             onShowActivity={() => onShowActivity(s.id)}
                             onRemove={() => void remove(s)}
@@ -244,18 +285,20 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
 
       {adding && (
         <AddSecretDialog
-          existing={secrets}
+          existing={allSecrets}
+          stores={stores}
+          onSaveStores={next => model.save({ stores: next })}
           fromVar={adding.fromVar}
           fromPreset={adding.preset}
           onClose={() => setAdding(null)}
           protectedOk={protectedOk}
           onAdd={async s => {
             savingIds.current.add(s.id);
-            const ok = await model.save({ secrets: [...secrets, s] });
+            const ok = await model.save({ secrets: [...allSecrets, s] });
             savingIds.current.delete(s.id);
             if (ok) {
               setAdding(null);
-              runProbe(s.id);
+              if (isKeychainKind(s.kind)) runProbe(s.id);
             }
             return ok;
           }}
@@ -270,10 +313,28 @@ export function SecretsTab({ model, initialAdd, onShowActivity }: {
             // the item moved stores (a signed build replacing a login-keychain
             // value): the secret must say where it is now, or reads miss it.
             if (kind !== replacing.kind) {
-              await model.save({ secrets: secrets.map(x => x.id === replacing.id ? { ...x, kind } : x) });
+              await model.save({ secrets: allSecrets.map(x => x.id === replacing.id ? { ...x, kind } : x) });
             }
             setReplacing(null);
             runProbe(replacing.id);
+          }}
+        />
+      )}
+
+      {changingRef && (
+        <ChangeReferenceDialog
+          secret={changingRef}
+          store={storeOf(changingRef, stores)}
+          onClose={() => setChangingRef(null)}
+          onSave={async reference => {
+            const ok = await model.save({ secrets: allSecrets.map(x => x.id === changingRef.id ? { ...x, reference } : x) });
+            // the old reference's result no longer applies; the row falls
+            // back to its store's health until Test access is pressed.
+            if (ok) {
+              const id = changingRef.id;
+              setProbes(p => { const next = { ...p }; delete next[id]; return next; });
+              setChangingRef(null);
+            }
           }}
         />
       )}
@@ -293,6 +354,7 @@ function StatusCell({ probe }: { probe: Probe | undefined }) {
     denied: { cls: "text-[var(--color-err)]", icon: <AlertTriangle className="h-3.5 w-3.5" /> },
     error: { cls: "text-[var(--color-fg-faint)]" },
     checking: { cls: "text-[var(--color-fg-faint)]" },
+    untested: { cls: "text-[var(--color-fg-faint)]" },
   };
   const l = look[st] ?? look.error;
   return (
@@ -308,11 +370,20 @@ function StatusCell({ probe }: { probe: Probe | undefined }) {
 
 /** The table's "Stored in" cell: who holds the value, and a faint line on
  *  what it is. */
-function StoredInCell({ secret }: { secret: SecretDef }) {
+function StoredInCell({ secret, stores }: { secret: SecretDef; stores: StoreDef[] }) {
   const { t } = useTranslation("secrets");
   const w = storedIn(secret);
   let main: React.ReactNode, sub: string;
-  if (w.by === "termic") {
+  if (w.by === "store") {
+    const st = storeOf(secret, stores);
+    main = (
+      <span className="inline-flex items-center gap-1.5" data-stored="store" data-store-id={w.store}>
+        {st && <StoreBadge kind={st.kind} />}
+        {st?.name ?? t("manage.secrets.stored.storeGone", { store: w.store })}
+      </span>
+    );
+    sub = shortRef(w.reference);
+  } else if (w.by === "termic") {
     main = (
       <span className="inline-flex items-center gap-1.5" data-stored={w.store}>
         <Lock className={cn("h-3.5 w-3.5 shrink-0", w.store === "protected" ? "text-[var(--color-fg-dim)]" : "text-[var(--color-warn)]")} />
@@ -330,7 +401,7 @@ function StoredInCell({ secret }: { secret: SecretDef }) {
   return (
     <div className="min-w-0 [overflow-wrap:anywhere]">
       <div>{main}</div>
-      <div className="text-[12px] text-[var(--color-fg-faint)]">{sub}</div>
+      <div className={cn("text-[12px] text-[var(--color-fg-faint)]", w.by === "store" && "font-mono")}>{sub}</div>
     </div>
   );
 }
@@ -387,18 +458,31 @@ function ReplaceDialog({ secret, onClose, onReplaced }: {
   );
 }
 
-function HealthCard({ secrets, probes }: { secrets: SecretDef[]; probes: Record<string, Probe> }) {
+function HealthCard({ secrets, probes, stores, storeStatus, onManageStores }: {
+  secrets: SecretDef[]; probes: Record<string, Probe>;
+  /** Configured stores, the Keychain left out (its locks show per secret). */
+  stores: UiStore[]; storeStatus: Record<string, StoreStatus>; onManageStores: () => void;
+}) {
   const { t } = useTranslation("secrets");
-  const done = secrets.map(s => ({ s, p: probes[s.id] })).filter(x => x.p && x.p.status !== "checking");
+  const done = secrets.map(s => ({ s, p: probes[s.id] })).filter(x => x.p && x.p.status !== "checking" && x.p.status !== "untested");
   const ok = done.filter(x => x.p!.status === "readable").length;
   const bad = done.find(x => x.p!.status !== "readable");
+  // a store secret nobody tested is neither readable nor a failure: it
+  // stays out of the total and gets its own line.
+  const untested = secrets.filter(s => probes[s.id]?.status === "untested").length;
+  const total = secrets.length - untested;
   let detail: string;
   if (secrets.length === 0) detail = t("manage.secrets.health.none");
-  else if (!bad) detail = t("manage.secrets.health.checkedNow");
+  else if (!bad) detail = untested === 0 ? t("manage.secrets.health.checkedNow")
+    : untested === 1 ? t("manage.secrets.health.untested_one", { count: 1 }) : t("manage.secrets.health.untested_other", { count: untested });
   else {
     const p = bad.p as SecretStatus;
+    // a store secret's lock or missing item is the store's, not the Keychain's
+    const store = storedIn(bad.s).by === "store" ? stores.find(x => x.id === bad.s.store)?.name ?? bad.s.store : null;
     detail = p.status === "error"
       ? t("manage.secrets.health.error", { name: bad.s.name, detail: p.detail })
+      : store && p.status === "locked" ? t("manage.secrets.health.storeLocked", { name: bad.s.name, store })
+      : store && p.status === "missing" ? t("manage.secrets.health.storeMissing", { name: bad.s.name, store })
       : t(`manage.secrets.health.${p.status}`, { name: bad.s.name });
   }
   return (
@@ -407,8 +491,20 @@ function HealthCard({ secrets, probes }: { secrets: SecretDef[]; probes: Record<
         ? <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-warn)]" />
         : <Check className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-ok)]" />}
       <div className="min-w-0">
-        <div className="text-[14px] font-medium">{t("manage.secrets.health.allReadable", { ok, total: secrets.length })}</div>
+        <div className="text-[14px] font-medium">{total === 0 && untested > 0 ? t("manage.secrets.health.noneTested") : t("manage.secrets.health.allReadable", { ok, total })}</div>
         <div className="mt-0.5 text-[12.5px] text-[var(--color-fg-dim)]">{detail}</div>
+        {stores.length > 0 && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="secrets-health-stores">
+            {stores.filter(x => needsYou(storeStatus[x.id])).map(x => (
+              <span key={x.id} data-health-store={x.id} className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-px text-[12px]">
+                <StoreBadge kind={x.kind} />{x.name}<StoreStatusChip status={storeStatus[x.id]} />
+              </span>
+            ))}
+            <button type="button" data-testid="secrets-manage-stores" onClick={onManageStores} className="text-[12.5px] text-[var(--color-accent)] underline underline-offset-2 hover:brightness-110">
+              {t("manage.secrets.health.manageStores")}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -503,9 +599,10 @@ function RenameInput({ secret, onRename, onDone }: {
   );
 }
 
-function ExpandedRow({ secret, testing, onHosts, onTest, onShowActivity, onRemove, onReplace, onRename }: {
-  secret: SecretDef; testing: boolean;
+function ExpandedRow({ secret, store, testing, onHosts, onTest, onShowActivity, onRemove, onReplace, onRename, onChangeRef }: {
+  secret: SecretDef; store: UiStore | null; testing: boolean;
   onHosts: (h: string[]) => void; onTest: () => void; onShowActivity: () => void; onRemove: () => void; onReplace: () => void; onRename: () => void;
+  onChangeRef: () => void;
 }) {
   const { t } = useTranslation("secrets");
   const where = storedIn(secret);
@@ -521,7 +618,14 @@ function ExpandedRow({ secret, testing, onHosts, onTest, onShowActivity, onRemov
       <div className="grid grid-cols-3 gap-3">
         <div className={step} data-testid="secret-stored-box" data-stored={where.by === "termic" ? where.store : where.by}>
           <Eyebrow>{t("manage.secrets.row.step1")}</Eyebrow>
-          {where.by === "termic" ? <>
+          {where.by === "store" ? <>
+            <span className={cn("flex items-center gap-1.5", title)}>
+              {store && <StoreBadge kind={store.kind} />}
+              {t("manage.secrets.row.storedStore", { store: store?.name ?? where.store })}
+            </span>
+            <code className="font-mono text-[12px] text-[var(--color-fg)]" data-testid="secret-reference">{where.reference}</code>
+            <span>{t("manage.secrets.row.storedStoreNote")}</span>
+          </> : where.by === "termic" ? <>
             <span className={cn("flex items-center gap-1.5", title)}>
               <Lock className={cn("h-3.5 w-3.5 shrink-0", where.store === "protected" ? "text-[var(--color-fg-dim)]" : "text-[var(--color-warn)]")} />
               {where.store === "protected" ? t("manage.secrets.row.storedProtected") : t("manage.secrets.row.storedLogin")}
@@ -571,16 +675,54 @@ function ExpandedRow({ secret, testing, onHosts, onTest, onShowActivity, onRemov
         <Button size="sm" onClick={onTest} disabled={testing} data-testid="secret-test">
           {testing ? t("manage.secrets.row.testing") : t("manage.secrets.row.test")}
         </Button>
-        <InfoTip text={t(where.by === "termic" ? "manage.secrets.row.testNoteOwned" : where.by === "gh" ? "manage.secrets.row.testNoteGh" : "manage.secrets.row.testNote")} />
+        <InfoTip text={where.by === "store"
+          ? t("manage.secrets.row.testNoteStore", { store: store?.name ?? where.store })
+          : t(where.by === "termic" ? "manage.secrets.row.testNoteOwned" : where.by === "gh" ? "manage.secrets.row.testNoteGh" : "manage.secrets.row.testNote")} />
         <Button size="sm" onClick={onShowActivity} data-testid="secret-activity">{t("manage.secrets.row.showActivity")}</Button>
         {where.by === "termic" && (
           <Button size="sm" onClick={onReplace} data-testid="secret-replace">
             {where.what === "token" ? t("manage.secrets.row.replaceToken") : t("manage.secrets.row.replaceKey")}
           </Button>
         )}
+        {where.by === "store" && (
+          <Button size="sm" onClick={onChangeRef} data-testid="secret-change-ref">{t("manage.secrets.row.changeRef")}</Button>
+        )}
         <Button size="sm" onClick={onRename} data-testid="secret-rename-button">{t("manage.secrets.row.rename")}</Button>
         <Button size="sm" variant="danger" className="ml-auto" onClick={onRemove} data-testid="secret-remove">{t("manage.secrets.row.remove")}</Button>
       </div>
     </div>
+  );
+}
+
+/** Point a store secret at another item in the same store. Nothing is
+ *  written to the store: only the reference Termic reads changes. */
+function ChangeReferenceDialog({ secret, store, onClose, onSave }: {
+  secret: SecretDef; store: UiStore | null; onClose: () => void; onSave: (reference: string) => void | Promise<void>;
+}) {
+  const { t } = useTranslation("secrets");
+  const [value, setValue] = useState(secret.reference ?? "");
+  const ok = opRefOk(value.trim());
+  return (
+    <AppDialog
+      open
+      onOpenChange={v => { if (!v) onClose(); }}
+      title={t("manage.secrets.changeRef.title", { name: secret.name })}
+      description={t("manage.secrets.changeRef.body", { store: store?.name ?? secret.store ?? "" })}
+      className="max-w-lg"
+    >
+      <div className="flex flex-col gap-4" data-testid="change-ref-dialog">
+        <label className="flex flex-col gap-1">
+          <span className="text-[13px] font-medium">{t("manage.add.reference")}</span>
+          <Input data-testid="change-ref-value" spellCheck={false} value={value} onChange={e => setValue(e.target.value)} className="font-mono" aria-invalid={!ok} />
+          {!ok && value.trim() !== "" && <span className="text-[12px] text-[var(--color-err)]">{t("manage.add.problem.reference")}</span>}
+        </label>
+        <div className="flex items-center justify-end gap-2">
+          <Button onClick={onClose}>{t("common:cancel")}</Button>
+          <Button variant="primary" data-testid="change-ref-submit" disabled={!ok || value.trim() === secret.reference} onClick={() => void onSave(value.trim())}>
+            {t("manage.secrets.changeRef.submit")}
+          </Button>
+        </div>
+      </div>
+    </AppDialog>
   );
 }

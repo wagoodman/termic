@@ -159,7 +159,7 @@ const openMenu = (sel: string) => browser.execute((s) => {
     await browser.waitUntil(async () => (await modePressed("enforce-fs")) === "true",
       { timeout: 5_000, timeoutMsg: "picking a role did not switch the draft to Enforce FS" });
     // seen from the Secrets pane, the rail says what the cage became.
-    expect(await textOf(`${dialog} [data-testid="rail-isolation-sub"]`)).toBe("Enforcing (FS), Keychain blocked");
+    expect(await textOf(`${dialog} [data-testid="rail-isolation-sub"]`)).toBe("Enforcing (FS), credential stores blocked");
     expect(await pressed("reviewer")).toBe("true");
     expect(await blockChecked()).toBe("true");
     // Monitor cannot block the Keychain either, so it switches the same way.

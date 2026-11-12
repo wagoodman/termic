@@ -2,7 +2,7 @@
 //! with its own test CA). Nothing here touches the network.
 
 use super::*;
-use crate::secrets::{ApiKeyCfg, Effect, Recipe, Rule, RuleSet};
+use crate::secrets::{ApiKeyCfg, Effect, ItemKind, Recipe, Rule, RuleSet};
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
@@ -111,7 +111,7 @@ fn deps(up: &Upstream, peer_ok: bool) -> Deps {
         connector: up.connector.clone(),
         peer_ok: Arc::new(move |_, _| peer_ok),
         tcp_peer: None,
-        read_secret: Arc::new(|_| Ok(Arc::new(Secret::new(REAL.into())))),
+        read_secret: Arc::new(|_, _| Ok(Arc::new(Secret::new(REAL.into())))),
         live: Arc::new(|_, _| None),
         profile: None,
     }
@@ -119,7 +119,7 @@ fn deps(up: &Upstream, peer_ok: bool) -> Deps {
 
 fn start_for(task: &str, role: &Role, up: &Upstream, peer_ok: bool, proxy_port: Option<u16>, allow_all: bool) -> BrokerHandle {
     start_with(StartArgs {
-        task_id: task, role, secrets: &[secret()], task_allows: &[],
+        task_id: task, role, secrets: &[secret()], stores: &[], task_allows: &[],
         host_patterns: vec![], allow_all_hosts: allow_all, proxy_port,
         dir: new_spawn_dir().unwrap(),
     }, deps(up, peer_ok)).unwrap()
@@ -309,9 +309,9 @@ fn pause_wrong_peer_and_keychain_errors_refuse() {
     assert_eq!(events("t-peer").suspicious[0].kind, "wrong_peer");
 
     let mut d = deps(&up, true);
-    d.read_secret = Arc::new(|_| Err(SecretStatus::Locked));
+    d.read_secret = Arc::new(|_, _| Err(SecretStatus::Locked));
     let h3 = start_with(StartArgs {
-        task_id: "t-locked", role: &role(vec![]), secrets: &[secret()], task_allows: &[],
+        task_id: "t-locked", role: &role(vec![]), secrets: &[secret()], stores: &[], task_allows: &[],
         host_patterns: vec![], allow_all_hosts: false, proxy_port: None, dir: new_spawn_dir().unwrap(),
     }, d).unwrap();
     let resp = over_socket(&h3, &format!("GET /user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token {}\r\n\r\n", gh_token(&h3)));
@@ -495,7 +495,7 @@ fn api_secret(header: &str, scheme: &str) -> SecretDef {
 fn start_api(task: &str, secrets: &[SecretDef], up: &Upstream, proxy_port: Option<u16>) -> BrokerHandle {
     let role = Role { id: "dev".into(), name: "Dev".into(), secrets: secrets.iter().map(|s| s.id.clone()).collect(), ..Default::default() };
     start_with(StartArgs {
-        task_id: task, role: &role, secrets, task_allows: &[], host_patterns: vec![], allow_all_hosts: false,
+        task_id: task, role: &role, secrets, stores: &[], task_allows: &[], host_patterns: vec![], allow_all_hosts: false,
         proxy_port, dir: new_spawn_dir().unwrap(),
     }, deps(up, true)).unwrap()
 }
@@ -655,7 +655,7 @@ fn start_api_checked(task: &str, up: &Upstream, proxy_port: Option<u16>) -> Brok
     let secrets = [api_secret("authorization", "Bearer")];
     let role = Role { id: "dev".into(), name: "Dev".into(), secrets: vec!["oa".into()], ..Default::default() };
     start_with(StartArgs {
-        task_id: task, role: &role, secrets: &secrets, task_allows: &[], host_patterns: vec![], allow_all_hosts: false,
+        task_id: task, role: &role, secrets: &secrets, stores: &[], task_allows: &[], host_patterns: vec![], allow_all_hosts: false,
         proxy_port, dir: new_spawn_dir().unwrap(),
     }, d).unwrap()
 }
@@ -750,10 +750,10 @@ fn owned_github_secret_delivers_like_a_gh_login() {
     let mut s = secret();
     s.service = crate::secrets::owned_service("gh");
     s.account = crate::secrets::OWNED_ACCOUNT.into();
-    s.kind = crate::secrets::KeychainKind::Protected;
-    assert!(s.is_owned() && crate::secrets::validate(std::slice::from_ref(&s), &[]).is_empty());
+    s.kind = crate::secrets::ItemKind::Protected;
+    assert!(s.is_owned() && crate::secrets::validate(std::slice::from_ref(&s), &[], &[]).is_empty());
     let h = start_with(StartArgs {
-        task_id: "t-owned-gh", role: &role(vec![]), secrets: &[s], task_allows: &[],
+        task_id: "t-owned-gh", role: &role(vec![]), secrets: &[s], stores: &[], task_allows: &[],
         host_patterns: vec![], allow_all_hosts: false, proxy_port: None,
         dir: new_spawn_dir().unwrap(),
     }, deps(&up, true)).unwrap();
@@ -776,7 +776,7 @@ fn a_secret_taken_off_the_live_role_is_revoked() {
     let mut d = deps(&up, true);
     d.live = Arc::new(|_, _| Some((Role { id: "rev".into(), name: "Reviewer".into(), ..Default::default() }, vec![])));
     let h = start_with(StartArgs {
-        task_id: "t-revoked", role: &reviewer(), secrets: &[secret()], task_allows: &[],
+        task_id: "t-revoked", role: &reviewer(), secrets: &[secret()], stores: &[], task_allows: &[],
         host_patterns: vec![], allow_all_hosts: false, proxy_port: None, dir: new_spawn_dir().unwrap(),
     }, d).unwrap();
     let resp = over_socket(&h, &format!("GET /user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token {}\r\n\r\n", gh_token(&h)));
@@ -839,7 +839,7 @@ fn bindings_changed_flags_only_what_a_spawn_baked_in() {
     let started = reviewer();
     let h = start_for("t-stale", &started, &up, true, None, false);
     let sp = &h.spawn;
-    let ch = |roles: &[Role], secrets: &[SecretDef]| bindings_changed(sp, roles, secrets);
+    let ch = |roles: &[Role], secrets: &[SecretDef]| bindings_changed(sp, roles, secrets, &[]);
 
     assert!(!ch(std::slice::from_ref(&started), &[secret()]), "unchanged");
     assert!(!ch(&[role(vec![])], &[secret()]), "rules are read live");
@@ -852,6 +852,33 @@ fn bindings_changed_flags_only_what_a_spawn_baked_in() {
     let added = Role { secrets: vec!["gh".into(), "gh2".into()], ..started.clone() };
     assert!(ch(&[added], &[secret(), other]), "secret added");
     assert!(ch(std::slice::from_ref(&started), &[SecretDef { hosts: vec!["api.github.com".into()], ..secret() }]), "hosts edited");
+}
+
+#[test]
+fn a_store_secret_reads_through_its_store_and_names_it_when_it_cannot() {
+    use crate::secrets::Provider;
+    let up = upstream("200 OK");
+    let s = SecretDef { kind: ItemKind::Onepassword, store: "acme".into(), reference: "op://Dev/gh/token".into(),
+        service: String::new(), account: String::new(), ..secret() };
+    let stores = [StoreDef { id: "acme".into(), name: "1Password · acme".into(), provider: Provider::Onepassword, account: "AACCT".into() }];
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let mut d = deps(&up, true);
+    let seen2 = seen.clone();
+    d.read_secret = Arc::new(move |_, st| {
+        *seen2.lock().unwrap() = st.map(|st| st.account.clone());
+        Err(SecretStatus::Locked)
+    });
+    let h = start_with(StartArgs {
+        task_id: "t-store", role: &reviewer(), secrets: std::slice::from_ref(&s), stores: &stores, task_allows: &[],
+        host_patterns: vec![], allow_all_hosts: true, proxy_port: None, dir: new_spawn_dir().unwrap(),
+    }, d).unwrap();
+    let resp = over_socket(&h, &format!("GET /user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token {}\r\n\r\n", gh_token(&h)));
+    assert!(resp.contains(" 503 ") && resp.contains("store \"1Password · acme\" is locked"), "{resp}");
+    assert_eq!(seen.lock().unwrap().as_deref(), Some("AACCT"), "read with the secret's store");
+    // re-pointing the store at another account makes the spawn stale.
+    assert!(!bindings_changed(&h.spawn, &[reviewer()], std::slice::from_ref(&s), &stores));
+    let moved = [StoreDef { account: "OTHER".into(), ..stores[0].clone() }];
+    assert!(bindings_changed(&h.spawn, &[reviewer()], &[s], &moved));
 }
 
 #[test]
@@ -878,4 +905,21 @@ fn a_task_pause_covers_its_shells_and_a_forgotten_shell_starts_clean() {
     assert!(counts("t-pause-shells").paused);
     set_paused("t-pause-shells", false);
     forget_task_shells("t-pause-other");
+}
+
+#[test]
+fn an_unreadable_reason_never_carries_the_providers_error_text() {
+    let leak = SecretStatus::Error("[ERROR] alice@acme.com: no item \"prod-db\" in vault \"Infra\"".into());
+    let op = StoreDef { id: "op1".into(), name: "1Password · acme".into(), ..Default::default() };
+    let kc = SecretDef::default();
+    let ops = SecretDef { kind: ItemKind::Onepassword, store: "op1".into(), ..Default::default() };
+    for (s, store) in [(&kc, None), (&ops, Some(&op)), (&ops, None)] {
+        let why = unreadable_reason(s, store, &leak);
+        assert!(!why.contains("alice") && !why.contains("Infra"), "{why}");
+    }
+    // control: the store's display name is still named.
+    assert_eq!(unreadable_reason(&ops, Some(&op), &leak), "store \"1Password · acme\" could not be read");
+    // a store secret whose store is gone is not blamed on the Keychain.
+    assert_eq!(unreadable_reason(&ops, None, &leak), "its store no longer exists");
+    assert_eq!(unreadable_reason(&kc, None, &leak), "the Keychain could not be read");
 }

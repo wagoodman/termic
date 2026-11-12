@@ -96,6 +96,7 @@ pub struct SandboxBundle {
 pub struct BrokerSetup {
     pub role: crate::secrets::Role,
     pub secrets: Vec<crate::secrets::SecretDef>,
+    pub stores: Vec<crate::secrets::StoreDef>,
 }
 
 /// Live agent PTYs per task that can reach the Keychain.
@@ -1736,6 +1737,15 @@ pub(crate) fn render_profile_with(
             out.push_str(&format!("(deny file-read* file-write* (subpath \"{}\"))\n", sbpl_escape(&p)));
         }
         out.push_str(KEYCHAIN_FILE_DENY);
+        // every known credential store goes with it, whether or not one is
+        // configured: rules for an absent app cost nothing, and the profile
+        // stays independent of Settings (sandbox.md "Credential stores").
+        out.push_str("\n;; --- 1Password blocked for this task ---\n");
+        out.push_str(ONEPASSWORD_MACH_DENY);
+        for p in onepassword_dirs(&home) {
+            out.push_str(&format!("(deny file-read* file-write* (subpath \"{}\"))\n", sbpl_escape(&p)));
+        }
+        out.push_str(&onepassword_group_file_rules(&home));
     }
 
     // Every brokered spawn's scratch dir sits under one base in /private/tmp,
@@ -1755,6 +1765,11 @@ pub(crate) fn render_profile_with(
     // FINAL network rule AFTER every allow that could match (the broad
     // unix-socket allow, EnforceFs's `(allow network*)`, and the agy
     // special case's blanket outbound allow).
+    // a blocked task's sockets into 1Password's group container, all but
+    // the SSH agent's: if op reaches the app over a socket there instead of
+    // Mach, the broad unix-socket allow below would let it through.
+    // Emitted with the control-plane deny, after every network allow.
+    let op_sockets = blocks_keychain(task, mode).then(|| onepassword_socket_rules(&home));
     let socket_deny = control.socket.as_ref().map(|sock| {
         format!(
             ";; --- Termic control plane: caged agents get NO CLI surface.\n;;     FINAL network rule; last-match-wins beats the allows above. ---\n(deny network-outbound (remote unix-socket (path-literal \"{}\")))\n",
@@ -1771,6 +1786,7 @@ pub(crate) fn render_profile_with(
         // leave egress to the user's own controls.
         out.push_str("\n;; --- Network: UNRESTRICTED (filesystem-only enforce) ---\n");
         out.push_str("(allow network*)\n");
+        if let Some(r) = &op_sockets { out.push_str(r); }
         // The socket deny applies in EnforceFs too: the network sandbox
         // is off here, so without it the control socket is reachable
         // from inside the FS cage.
@@ -1796,6 +1812,7 @@ pub(crate) fn render_profile_with(
         out.push_str("(allow network-outbound)\n");
     }
 
+    if let Some(r) = &op_sockets { out.push_str(r); }
     // MUST stay last: after the broad unix-socket allow and the agy
     // blanket outbound allow above.
     if let Some(deny) = &socket_deny {
@@ -2349,6 +2366,7 @@ fn start_broker_for(
         task_id: key,
         role: &b.role,
         secrets: &b.secrets,
+        stores: &b.stores,
         task_allows,
         host_patterns,
         allow_all_hosts,
@@ -2356,6 +2374,8 @@ fn start_broker_for(
         dir,
     }, task.profile.clone())?;
     if let Some(p) = proxy { p.attach_broker(h.mitm_ctx()); }
+    // a store's prompt now, while the user is watching the task start.
+    crate::broker::prefetch(key, &b.role, &b.secrets, &b.stores);
     dlog(&format!("[sandbox/{key}] broker up: role {} socket={:?} base_url_port={:?}", b.role.name, h.socket_path, h.base_url_port));
     Ok(h)
 }
@@ -2648,6 +2668,82 @@ const KEYCHAIN_FILE_DENY: &str = r#"(deny file-read* file-write*
     (require-not (subpath "/System/Library/Keychains"))
     (require-not (subpath "/Library/Keychains"))))
 "#;
+
+/// What `op` uses to reach the 1Password app, by name. A sandboxed app in
+/// 1Password's app group can only register Mach names under its team id,
+/// so the prefix covers the CLI integration's XPC endpoint without naming
+/// it. Not yet measured with the deny log (sandbox.md "Not measured yet"):
+/// the opt-in `onepassword_block_cuts_off_op_in_the_cage` test is the check.
+///
+/// The group container (`~/Library/Group Containers/2BUA8C4S2C.com.1password`)
+/// is cut off too, files and sockets, even under a user allow that covers
+/// it (`~/Library`): it holds the app's encrypted vault data. The 1Password
+/// SSH agent's socket inside it is the one exception, since that agent
+/// signs without ever handing out a value (`onepassword_group_file_rules`,
+/// `onepassword_socket_rules`).
+const ONEPASSWORD_MACH_DENY: &str = r#"(deny mach-lookup
+  (global-name-prefix "2BUA8C4S2C.com.1password")
+  (global-name-prefix "com.1password"))
+"#;
+
+/// 1Password's group container, where any socket op could use instead of
+/// Mach would live.
+const ONEPASSWORD_GROUP: &str = "Library/Group Containers/2BUA8C4S2C.com.1password";
+
+/// The group container, literal and resolved home.
+fn onepassword_group_dirs(home: &str) -> Vec<String> {
+    let lit = format!("{}/{ONEPASSWORD_GROUP}", home.trim_end_matches('/'));
+    let canon = canonicalize_or_keep(&lit);
+    if canon != lit && !canon.is_empty() { vec![lit, canon] } else { vec![lit] }
+}
+
+/// File access to the group container denied, then just enough handed back
+/// for the SSH agent's socket: reading it, and the metadata of the two dirs
+/// on its way. Never a write, so the agent cannot swap the socket for its
+/// own. Whether a connect needs any of it is not measured (sandbox.md "Not
+/// measured yet"); these are the most it could need.
+fn onepassword_group_file_rules(home: &str) -> String {
+    let mut out = String::new();
+    for d in onepassword_group_dirs(home) {
+        let d = sbpl_escape(&d);
+        out.push_str(&format!("(deny file-read* file-write* (subpath \"{d}\"))\n"));
+        out.push_str(&format!("(allow file-read-metadata (path-literal \"{d}\") (path-literal \"{d}/t\"))\n"));
+        out.push_str(&format!("(allow file-read* (path-literal \"{d}/t/agent.sock\"))\n"));
+    }
+    out
+}
+
+/// Socket connects into the group container denied, then the SSH agent's
+/// own socket re-allowed (last match wins), literal and resolved home.
+fn onepassword_socket_rules(home: &str) -> String {
+    let dirs = onepassword_group_dirs(home);
+    let mut out = String::from("\n;; --- 1Password blocked: no socket into its group container but the SSH agent's ---\n");
+    for d in &dirs {
+        out.push_str(&format!("(deny network-outbound (remote unix-socket (subpath \"{}\")))\n", sbpl_escape(d)));
+    }
+    for d in &dirs {
+        out.push_str(&format!("(allow network-outbound (remote unix-socket (path-literal \"{}/t/agent.sock\")))\n", sbpl_escape(d)));
+    }
+    out
+}
+
+/// op's own config dirs (account list, device id, and for a manual
+/// `op signin` its session state), literal and resolved, like
+/// `keychain_dirs`.
+pub(crate) fn onepassword_dirs(home: &str) -> Vec<String> {
+    let home = home.trim_end_matches('/');
+    let mut out = Vec::new();
+    // ponytail: Termic's own XDG_CONFIG_HOME stands in for the agent's;
+    // default-deny covers an XDG dir anywhere else.
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok().filter(|x| x.starts_with('/')).map(|x| format!("{}/op", x.trim_end_matches('/')));
+    let rels = [".config/op", ".op", ".config/.op"].map(|r| format!("{home}/{r}"));
+    for lit in rels.into_iter().chain(xdg) {
+        let canon = canonicalize_or_keep(&lit);
+        if canon != lit && !canon.is_empty() { out.push(canon); }
+        out.push(lit);
+    }
+    out
+}
 
 /// Whether this profile cuts off the Keychain. The renderer emits the block
 /// under it and `provision` registers the PTY's hold from it, so the footer
@@ -4025,6 +4121,102 @@ mod tests {
         // `/System/Volumes/Data` reaches every home dir, so all of `/System`
         // must never be exempt from the keychain file deny.
         assert!(!KEYCHAIN_FILE_DENY.contains("(subpath \"/System\")"), "exempt only the system keychain dirs");
+    }
+
+    #[test]
+    fn onepassword_block_renders_with_the_keychain_block_only() {
+        let home = dirs::home_dir().unwrap().to_string_lossy().into_owned();
+        let deny = format!("(deny file-read* file-write* (subpath \"{}/.config/op\"))", sbpl_escape(&home));
+        for mode in [SandboxMode::Enforce, SandboxMode::EnforceFs] {
+            let off = keychain_profile(mode, false);
+            assert!(!off.contains(ONEPASSWORD_MACH_DENY) && !off.contains(&deny), "{mode:?}: off means no 1Password rules");
+            let on = keychain_profile(mode, true);
+            assert!(on.contains(ONEPASSWORD_MACH_DENY), "{mode:?}: mach deny missing");
+            assert!(on.contains(&deny), "{mode:?}: op config deny missing");
+            // last match wins: after the header's blanket mach allow and after
+            // every file allow.
+            assert!(on.find(ONEPASSWORD_MACH_DENY) > on.find("(allow mach-lookup)"), "{mode:?}");
+            // (the group container's own socket allow aside, checked below.)
+            let rest = on.replace(&onepassword_group_file_rules(&home), "");
+            assert!(rest.rfind(&deny) > rest.rfind("(allow file-"), "{mode:?}: a file allow follows the op deny");
+            // the group container's files are cut after every file allow,
+            // only the SSH agent's socket handed back (read, never write).
+            let group = sbpl_escape(&format!("{home}/{ONEPASSWORD_GROUP}"));
+            let files = on.find(&format!("(deny file-read* file-write* (subpath \"{group}\"))")).expect("group file deny");
+            let sock = on.find(&format!("(allow file-read* (path-literal \"{group}/t/agent.sock\"))")).expect("agent socket read");
+            assert!(rest.rfind("(allow file-") < Some(files) && files < sock, "{mode:?}: order is allows, deny, socket");
+            assert!(!on.lines().any(|l| l.contains("allow file-write") && l.contains(ONEPASSWORD_GROUP)), "{mode:?}: never writable");
+            // its sockets are cut, and the SSH agent's is re-allowed after
+            // that, after every network allow.
+            let cut = on.find("(deny network-outbound (remote unix-socket (subpath").expect("socket deny");
+            let agent = on.find("/t/agent.sock\")))").expect("agent re-allow");
+            let broad = on.rfind(if mode == SandboxMode::EnforceFs { "(allow network*)" } else { "(allow network-outbound (remote unix-socket))" }).unwrap();
+            assert!(broad < cut && cut < agent, "{mode:?}: order is allow, deny, agent");
+            assert!(!off.contains(ONEPASSWORD_GROUP), "{mode:?}");
+        }
+        assert!(!keychain_profile(SandboxMode::Monitor, true).contains(ONEPASSWORD_MACH_DENY), "Monitor never blocks");
+    }
+
+    /// sandbox-exec parses and type-checks a profile before it applies it
+    /// (a bad filter exits 65 with a parse error), so this proves the
+    /// blocked profile compiles even inside a cage, where applying a nested
+    /// one is refused (`sandbox_apply: Operation not permitted`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn blocked_profiles_compile() {
+        for mode in [SandboxMode::Enforce, SandboxMode::EnforceFs] {
+            let out = Command::new("/usr/bin/sandbox-exec").arg("-p").arg(keychain_profile(mode, true)).arg("/usr/bin/true")
+                .stdin(std::process::Stdio::null()).output().expect("spawn sandbox-exec");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() || err.contains("sandbox_apply"), "{mode:?}: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn onepassword_dirs_cover_the_resolved_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("real/.config/op")).unwrap();
+        let real = canonicalize_or_keep(&tmp.path().join("real").to_string_lossy());
+        let link = tmp.path().join("home");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let home = link.to_string_lossy().into_owned();
+        let dirs = onepassword_dirs(&home);
+        assert!(dirs.contains(&format!("{home}/.config/op")) && dirs.contains(&format!("{real}/.config/op")), "{dirs:?}");
+        assert!(dirs.contains(&format!("{home}/.op")));
+    }
+
+    /// Opt-in (`TERMIC_OP_CAGE_TEST=1`, needs op 2 with the app integration
+    /// on and the app unlocked): `op whoami` works in an open cage and fails
+    /// in a blocked one. The control is what proves the rules, not the
+    /// failure alone. Never reads an item.
+    ///
+    /// Both runs use a copy of op's config in a temp dir (`--config`), which
+    /// neither cage denies, the way an agent would sidestep the config dir
+    /// deny. So a blocked failure can only be the app's transport being cut,
+    /// not op missing its account list.
+    #[test]
+    fn onepassword_block_cuts_off_op_in_the_cage() {
+        if std::env::var_os("TERMIC_OP_CAGE_TEST").is_none() || !cage_available() { return; }
+        use std::os::unix::fs::PermissionsExt;
+        let op = ["/opt/homebrew/bin/op", "/usr/local/bin/op"].into_iter().find(|p| Path::new(p).exists()).expect("op");
+        let real = dirs::home_dir().unwrap().join(".config/op/config");
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(cfg.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::copy(&real, cfg.path().join("config")).expect("op's config (sign in first)");
+        std::fs::set_permissions(cfg.path().join("config"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let whoami = |profile: &str| {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(f.path(), profile).unwrap();
+            let out = Command::new("/usr/bin/sandbox-exec").arg("-f").arg(f.path()).arg(op).arg("--config").arg(cfg.path()).arg("whoami")
+                .stdin(std::process::Stdio::null()).output().expect("spawn sandbox-exec");
+            // a profile sandbox-exec refused also fails: that is not op cut off.
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!err.starts_with("sandbox-exec:"), "the profile did not apply: {err}");
+            out.status.success()
+        };
+        assert!(whoami(&keychain_profile(SandboxMode::EnforceFs, false)), "control: op should reach the app in an open cage (sign in first)");
+        assert!(!whoami(&keychain_profile(SandboxMode::EnforceFs, true)), "blocked cage must not reach the 1Password app");
     }
 
     #[test]

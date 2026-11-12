@@ -10,7 +10,7 @@ export default {
   seededFromProject: "Picked for you from this project's default. Saved on the task when you create it; changing a default later doesn't move this task.",
   seededFromAgent: "Picked for you from {{agent}}'s default. Saved on the task when you create it; changing a default later doesn't move this task.",
   disabledNoSeatbelt: "A role needs Enforcing or Enforcing (FS), which this computer cannot run.",
-  roleSwitchesCage: "Picking a role switches this task to Enforcing (FS) and blocks the Keychain: an agent that can reach your Keychain could read the real item itself.",
+  roleSwitchesCage: "Picking a role switches this task to Enforcing (FS) and blocks credential stores: an agent that can reach your Keychain or password manager could read the real item itself.",
   disabledDocker: "Not available in Docker yet. Pick Enforcing or Enforcing (FS) above to give this task a role.",
 
   // right column
@@ -32,9 +32,18 @@ export default {
   // key (sidebar, title bar)
   keyTip: "Secrets role: {{role}}",
   keySuspiciousTip: "Secrets role: {{role}}. Something in this task tried to misuse a secret.",
-  keyUnappliedTip: "Secrets role {{role}} is set but does not apply: this task does not block its Keychain, or runs in Docker.",
+  keyUnappliedTip: "Secrets role {{role}} is set but does not apply: this task does not block credential stores, or runs in Docker.",
 
   // the cage popover's Secrets row, status lines and role-rule rows
+  chipStores_one: "{{count}} store needs you",
+  chipStores_other: "{{count}} stores need you",
+  storeStatus: {
+    locked: "{{store}} is locked. The next read asks you to approve it.",
+    signed_out: "{{store}} is signed out on this Mac.",
+    not_installed: "The CLI {{store}} needs is not installed.",
+    error: "{{store}} could not be checked.",
+  },
+  storeAction: { unlock: "Unlock", signIn: "Sign in" },
   pause: "Pause secrets",
   resume: "Resume secrets",
   pauseTip: "Refuse every brokered request from this task until you resume. Applies now, no restart.",

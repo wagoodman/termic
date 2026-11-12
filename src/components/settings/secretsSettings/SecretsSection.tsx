@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { Role, SecretDef } from "@/lib/types";
+import type { Role, SecretDef, StoreDef } from "@/lib/types";
 import { settingsLoad } from "@/lib/ipc";
 import { useUI } from "@/store/ui";
 import { useApp } from "@/store/app";
@@ -15,16 +15,17 @@ import { TabStrip } from "./parts";
 import { SecretsTab } from "./SecretsTab";
 import { RolesTab } from "./RolesTab";
 import { ActivityTab } from "./ActivityTab";
+import { StoresTab } from "./StoresTab";
 import { ENV_TAB_HIGHLIGHT, KeptOutCard } from "./KeptOut";
 import type { SecretPreset } from "./model";
 
-type Tab = "secrets" | "roles" | "env" | "activity";
+type Tab = "secrets" | "stores" | "roles" | "env" | "activity";
 
-export interface SecretsModel {
-  secrets: SecretDef[];
-  roles: Role[];
-  /** Persist both lists. Resolves false when the save failed (already toasted). */
-  save: (next: { secrets?: SecretDef[]; roles?: Role[] }) => Promise<boolean>;
+type Lists = { secrets: SecretDef[]; roles: Role[]; stores: StoreDef[] };
+
+export interface SecretsModel extends Lists {
+  /** Persist the lists given. Resolves false when the save failed (already toasted). */
+  save: (next: Partial<Lists>) => Promise<boolean>;
 }
 
 export function SecretsSection() {
@@ -44,22 +45,24 @@ export function SecretsSection() {
   // "Add as a secret" on the Env vars tab opens the Add dialog, which lives
   // on the Secrets tab, so the new secret shows up where it was added.
   const [pendingAdd, setPendingAdd] = useState<{ fromVar: string; preset: SecretPreset } | null>(null);
+  // every store's health, asked once per open (and again after an unlock).
+  useEffect(() => { void useSecrets.getState().refreshStoreStatus(); }, []);
 
   // The page edits a local copy, updated synchronously on every save, and
   // persists in the background. The backend copy lags by a settings round
   // trip, and a blur-commit followed by a click (rename, then pick a colour)
   // would otherwise build the second save from the pre-rename role and undo
   // the first. Seeded once; re-seeded only when a save fails.
-  const [local, setLocal] = useState<{ secrets: SecretDef[]; roles: Role[] } | null>(null);
+  const [local, setLocal] = useState<Lists | null>(null);
   const localRef = useRef(local);
-  const seed = useCallback((s: { secrets?: SecretDef[]; roles?: Role[] }) => {
-    const v = { secrets: s.secrets ?? [], roles: s.roles ?? [] };
+  const seed = useCallback((s: { secrets?: SecretDef[]; roles?: Role[]; stores?: StoreDef[] }) => {
+    const v = { secrets: s.secrets ?? [], roles: s.roles ?? [], stores: s.stores ?? [] };
     localRef.current = v;
     setLocal(v);
   }, []);
   useEffect(() => { if (settings && !localRef.current) seed(settings); }, [settings, seed]);
 
-  const save = useCallback(async (next: { secrets?: SecretDef[]; roles?: Role[] }) => {
+  const save = useCallback(async (next: Partial<Lists>) => {
     if (!localRef.current) return false;
     const merged = { ...localRef.current, ...next };
     localRef.current = merged;
@@ -74,13 +77,15 @@ export function SecretsSection() {
       return false;
     }
     useSecrets.getState().put(next);
+    if (next.stores) void useSecrets.getState().refreshStoreStatus();
     return true;
   }, [patchOrError, t, seed]);
 
   const secrets = local?.secrets ?? [];
   const roles = local?.roles ?? [];
+  const stores = local?.stores ?? [];
 
-  const model: SecretsModel = { secrets, roles, save };
+  const model: SecretsModel = { secrets, roles, stores, save };
 
   return (
     <div className="flex flex-col gap-6" data-testid="secrets-section">
@@ -91,6 +96,7 @@ export function SecretsSection() {
         onChange={v => { setTab(v); setPendingAdd(null); if (v !== "activity") setActivityFilter(null); }}
         tabs={[
           { id: "secrets", label: t("manage.tabs.secrets") },
+          { id: "stores", label: t("manage.tabs.stores") },
           { id: "roles", label: t("manage.tabs.roles") },
           { id: "env", label: t("manage.tabs.env") },
           { id: "activity", label: t("manage.tabs.activity") },
@@ -99,8 +105,13 @@ export function SecretsSection() {
       {/* Nothing renders until settings load: an empty table for a frame
           would read as "your secrets are gone". */}
       {local && tab === "secrets" && (
-        <SecretsTab model={model} initialAdd={pendingAdd} onShowActivity={id => { setActivityFilter(id); setTab("activity"); }} />
+        <SecretsTab
+          model={model} initialAdd={pendingAdd}
+          onShowActivity={id => { setActivityFilter(id); setTab("activity"); }}
+          onManageStores={() => setTab("stores")}
+        />
       )}
+      {local && tab === "stores" && <StoresTab model={model} />}
       {local && tab === "roles" && <RolesTab model={model} initialRole={focusRole} />}
       {local && tab === "env" && (
         <KeptOutCard onAddSecret={(fromVar, preset) => { setPendingAdd({ fromVar, preset }); setTab("secrets"); }} />
